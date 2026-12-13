@@ -1,0 +1,9 @@
+{
+  "name": "OmniDocs Studio — Unified Office Suite",
+  "short_name": "OmniDocs",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f5f7",
+  "theme_color": "#1e2430",
+  "description": "Self-hosted browser and desktop office suite for DOCX, XLSX, PPTX, PDF, Forms, Rooms, DocBuilder, Converter, Plugins, and Integration API."
+}

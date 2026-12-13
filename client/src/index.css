@@ -1,0 +1,152 @@
+@import "tailwindcss";
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Document editor prose styles */
+.omnidocs-prose {
+  outline: none;
+  min-height: 820px;
+  color: #0f172a;
+  font-size: 14.5px;
+  line-height: 1.7;
+}
+
+.omnidocs-prose h1 {
+  font-size: 2rem;
+  font-weight: 700;
+  margin: 0 0 0.75rem;
+  color: #0f172a;
+  line-height: 1.25;
+}
+
+.omnidocs-prose h2 {
+  font-size: 1.4rem;
+  font-weight: 600;
+  margin: 1.4rem 0 0.6rem;
+  color: #1e293b;
+}
+
+.omnidocs-prose h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  margin: 1.1rem 0 0.45rem;
+  color: #334155;
+}
+
+.omnidocs-prose p {
+  margin: 0 0 0.75rem;
+}
+
+.omnidocs-prose ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0 0.9rem;
+}
+
+.omnidocs-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0 0.9rem;
+}
+
+.omnidocs-prose ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.omnidocs-prose ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.35rem 0;
+}
+
+.omnidocs-prose blockquote {
+  border-left: 3px solid #2563eb;
+  padding-left: 1rem;
+  margin: 0.9rem 0;
+  color: #475569;
+  font-style: italic;
+}
+
+.omnidocs-prose pre {
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 0.9rem 1rem;
+  border-radius: 0.5rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  overflow-x: auto;
+  margin: 0.9rem 0;
+}
+
+.omnidocs-prose code {
+  background: #f1f5f9;
+  color: #b91c1c;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  font-size: 0.88em;
+}
+
+.omnidocs-prose pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+
+.omnidocs-prose table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0;
+  table-layout: fixed;
+}
+
+.omnidocs-prose th,
+.omnidocs-prose td {
+  border: 1px solid #cbd5e1;
+  padding: 0.45rem 0.65rem;
+  vertical-align: top;
+  position: relative;
+}
+
+.omnidocs-prose th {
+  background: #f1f5f9;
+  font-weight: 600;
+  text-align: left;
+}
+
+.omnidocs-prose mark {
+  background: #fef08a;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.omnidocs-prose img {
+  max-width: 100%;
+  border-radius: 4px;
+  margin: 0.5rem 0;
+}
+
+.omnidocs-prose hr {
+  border: none;
+  border-top: 1px solid #cbd5e1;
+  margin: 1.5rem 0;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-surface {
+    box-shadow: none !important;
+    margin: 0 !important;
+    width: 100% !important;
+  }
+}
