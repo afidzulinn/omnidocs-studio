@@ -6,6 +6,7 @@ import type { AuthUser, IntegrationApiKey, RoomMember } from './types.js';
 
 export interface RequestAuthContext {
   kind: 'user' | 'apikey' | 'embed';
+  tenantId: string;
   user?: AuthUser;
   apiKey?: IntegrationApiKey;
   embed?: EmbedJwtPayload;
@@ -46,12 +47,23 @@ export function extractBearerToken(req: Request): string | null {
   return null;
 }
 
-export function authenticateToken(token: string): RequestAuthContext | null {
+export function resolveHeaderTenantId(req: Request): string {
+  const hdr = req.headers['x-tenant-id'];
+  const raw = typeof hdr === 'string' && hdr.trim()
+    ? hdr.trim()
+    : typeof req.query.tenantId === 'string' && req.query.tenantId.trim()
+      ? req.query.tenantId.trim()
+      : 'default';
+  return raw.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'default';
+}
+
+export function authenticateToken(token: string, requestedTenantId = 'default'): RequestAuthContext | null {
   if (token.startsWith('ods_live_')) {
     const key = findApiKeyByToken(token);
     if (!key) return null;
     return {
       kind: 'apikey',
+      tenantId: requestedTenantId || 'default',
       apiKey: key,
       scopes: key.scopes,
       displayName: `API Key: ${key.name}`,
@@ -62,6 +74,7 @@ export function authenticateToken(token: string): RequestAuthContext | null {
   if (embedPayload) {
     return {
       kind: 'embed',
+      tenantId: requestedTenantId || 'default',
       embed: embedPayload,
       scopes: embedPayload.mode === 'edit' ? ['documents:read', 'documents:write'] : ['documents:read'],
       displayName: embedPayload.userName,
@@ -74,6 +87,8 @@ export function authenticateToken(token: string): RequestAuthContext | null {
   if (!user) return null;
   return {
     kind: 'user',
+    // User JWT is strictly pinned to the user's own tenantId
+    tenantId: user.tenantId || 'default',
     user,
     scopes: ['*'],
     displayName: user.name,
@@ -92,7 +107,7 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
-  const ctx = authenticateToken(token);
+  const ctx = authenticateToken(token, resolveHeaderTenantId(req));
   if (!ctx) {
     res.status(401).json({
       error: token.startsWith('ods_live_')

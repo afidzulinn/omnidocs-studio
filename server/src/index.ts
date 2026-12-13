@@ -14,6 +14,7 @@ import {
   createRateLimiter,
   requireApiScope,
   requireAuth,
+  resolveHeaderTenantId,
 } from './middleware.js';
 import {
   addFormSubmission,
@@ -43,8 +44,10 @@ import {
   removeRoomMember,
 } from './docspace.js';
 import {
+  createTenant,
   getBrandingConfig,
   listAuditLogs,
+  listTenants,
   recordAuditEvent,
   renderMailMergeHtml,
   updateBrandingConfig,
@@ -123,11 +126,17 @@ export function createApp() {
   // ========================
   app.post('/api/auth/register', (req, res) => {
     try {
-      const { name, email, password } = req.body as { name?: string; email?: string; password?: string };
+      const { name, email, password, tenantId } = req.body as {
+        name?: string;
+        email?: string;
+        password?: string;
+        tenantId?: string;
+      };
       const result = registerUser({
         name: name || '',
         email: email || '',
         password: password || '',
+        tenantId: tenantId || resolveHeaderTenantId(req),
       });
       res.status(201).json(result);
     } catch (err) {
@@ -159,7 +168,7 @@ export function createApp() {
 
   app.get('/api/auth/me', requireAuth, async (req, res) => {
     const auth = req.auth!;
-    const rooms = await listRooms();
+    const rooms = await listRooms(auth.tenantId);
     const roomRoles: Record<string, string> = {};
     if (auth.kind === 'user' && auth.user) {
       for (const r of rooms) {
@@ -173,10 +182,44 @@ export function createApp() {
     }
     res.json({
       kind: auth.kind,
+      tenantId: auth.tenantId,
       user: auth.user || null,
       apiKey: auth.apiKey ? { id: auth.apiKey.id, name: auth.apiKey.name, prefix: auth.apiKey.prefix, scopes: auth.apiKey.scopes } : null,
       roomRoles,
     });
+  });
+
+  // ========================
+  // Multi-Tenant Provisioning (SaaS Platform Admin)
+  // ========================
+  app.get('/api/tenants', requireAuth, (req, res) => {
+    if (req.auth?.kind === 'user' && req.auth.user?.globalRole !== 'admin') {
+      res.status(403).json({ error: 'Only platform admins can list tenants.' });
+      return;
+    }
+    res.json({ tenants: listTenants() });
+  });
+
+  app.post('/api/tenants', requireAuth, (req, res) => {
+    if (req.auth?.kind === 'user' && req.auth.user?.globalRole !== 'admin') {
+      res.status(403).json({ error: 'Only platform admins can provision tenants.' });
+      return;
+    }
+    try {
+      const tenant = createTenant(req.body || {});
+      recordAuditEvent({
+        tenantId: tenant.id,
+        actor: req.auth?.displayName || 'Admin',
+        actorEmail: req.auth?.user?.email,
+        action: 'tenant.create',
+        targetType: 'tenant',
+        targetId: tenant.id,
+        details: `Provisioned tenant "${tenant.name}" (${tenant.plan})`,
+      });
+      res.status(201).json({ tenant });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
   });
 
   app.get('/api/auth/users', requireAuth, (_req, res) => {
@@ -186,8 +229,9 @@ export function createApp() {
   // ========================
   // Public Guest Share & Isolated Form Routes (No Auth Required)
   // ========================
-  app.get('/api/public/branding', (_req, res) => {
-    res.json({ branding: getBrandingConfig() });
+  app.get('/api/public/branding', (req, res) => {
+    const tenantId = resolveHeaderTenantId(req);
+    res.json({ branding: getBrandingConfig(tenantId), tenantId });
   });
 
   app.get('/api/public/rooms/:shareToken', async (req, res) => {
@@ -262,7 +306,7 @@ export function createApp() {
       return;
     }
     const limit = Number(req.query.limit || 100);
-    res.json({ logs: listAuditLogs(limit) });
+    res.json({ logs: listAuditLogs(limit, req.auth?.tenantId || 'default') });
   });
 
   app.put('/api/enterprise/branding', requireAuth, (req, res) => {
@@ -270,16 +314,18 @@ export function createApp() {
       res.status(403).json({ error: 'Only workspace admins can update White-Label Branding.' });
       return;
     }
-    const branding = updateBrandingConfig(req.body || {});
+    const tenantId = req.auth?.tenantId || 'default';
+    const branding = updateBrandingConfig(req.body || {}, tenantId);
     recordAuditEvent({
+      tenantId,
       actor: req.auth?.displayName || 'Admin',
       actorEmail: req.auth?.user?.email,
       action: 'enterprise.branding_update',
       targetType: 'workspace',
-      targetId: 'branding',
+      targetId: `branding:${tenantId}`,
       details: `Brand set to "${branding.brandName}"`,
     });
-    res.json({ branding });
+    res.json({ branding, tenantId });
   });
 
   app.post('/api/documents/compare', requireAuth, requireApiScope('documents:read'), async (req, res) => {
@@ -505,6 +551,7 @@ export function createApp() {
   // ========================
   app.get('/api/documents', requireAuth, requireApiScope('documents:read'), async (req, res) => {
     try {
+      const tenantId = req.auth?.tenantId || 'default';
       const roomId = typeof req.query.roomId === 'string' && req.query.roomId ? req.query.roomId : undefined;
       if (roomId) {
         const perm = await checkRoomPermission(req.auth, roomId, 'read', 'documents:read');
@@ -513,13 +560,13 @@ export function createApp() {
           return;
         }
       }
-      const docs = await listDocuments(roomId);
+      const docs = await listDocuments(roomId, tenantId);
       const accessible = [];
       for (const d of docs) {
         const perm = await checkRoomPermission(req.auth, d.roomId, 'read', 'documents:read');
         if (perm.ok) accessible.push(d);
       }
-      res.json({ documents: accessible });
+      res.json({ documents: accessible, tenantId });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -527,6 +574,7 @@ export function createApp() {
 
   app.post('/api/documents', requireAuth, requireApiScope('documents:write'), async (req, res) => {
     try {
+      const tenantId = req.auth?.tenantId || 'default';
       const { title, type, extension, roomId } = req.body as {
         title?: string;
         type?: DocumentType;
@@ -537,7 +585,9 @@ export function createApp() {
         res.status(400).json({ error: 'Invalid document type. Expected word, cell, slide, pdf, or form.' });
         return;
       }
-      const targetRoomId = roomId || (type === 'form' ? 'room-forms' : 'room-collab');
+      const targetRoomId =
+        roomId ||
+        (tenantId !== 'default' ? `room-${tenantId}-main` : type === 'form' ? 'room-forms' : 'room-collab');
       const perm = await checkRoomPermission(req.auth, targetRoomId, 'write', 'documents:write');
       if (!perm.ok) {
         res.status(perm.status).json({ error: perm.error });
@@ -549,8 +599,10 @@ export function createApp() {
         extension,
         roomId: targetRoomId,
         author: req.auth?.displayName,
+        tenantId,
       });
       recordAuditEvent({
+        tenantId,
         actor: req.auth?.displayName || 'User',
         actorEmail: req.auth?.user?.email,
         action: 'document.create',
@@ -558,7 +610,7 @@ export function createApp() {
         targetId: doc.id,
         details: `Created "${doc.title}.${doc.extension}" in ${targetRoomId}`,
       });
-      void dispatchWebhookEvent('document.created', { id: doc.id, title: doc.title, type: doc.type });
+      void dispatchWebhookEvent('document.created', { id: doc.id, title: doc.title, type: doc.type, tenantId });
       res.status(201).json({ document: doc });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -576,15 +628,21 @@ export function createApp() {
           res.status(400).json({ error: 'No file uploaded.' });
           return;
         }
+        const tenantId = req.auth?.tenantId || 'default';
         const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
-        const roomId = typeof req.body?.roomId === 'string' && req.body.roomId ? req.body.roomId : 'room-collab';
+        const roomId =
+          typeof req.body?.roomId === 'string' && req.body.roomId
+            ? req.body.roomId
+            : tenantId !== 'default'
+              ? `room-${tenantId}-main`
+              : 'room-collab';
         const perm = await checkRoomPermission(req.auth, roomId, 'write', 'documents:write');
         if (!perm.ok) {
           res.status(perm.status).json({ error: perm.error });
           return;
         }
-        const doc = await importUploadedDocument(originalName, req.file.buffer, roomId, req.auth?.displayName);
-        void dispatchWebhookEvent('document.created', { id: doc.id, title: doc.title, type: doc.type, imported: true });
+        const doc = await importUploadedDocument(originalName, req.file.buffer, roomId, req.auth?.displayName, tenantId);
+        void dispatchWebhookEvent('document.created', { id: doc.id, title: doc.title, type: doc.type, imported: true, tenantId });
         res.status(201).json({ document: doc });
       } catch (err) {
         res.status(500).json({ error: `Failed to import file: ${(err as Error).message}` });
@@ -601,6 +659,10 @@ export function createApp() {
     const doc = await getDocument(id);
     if (!doc) {
       res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    if (req.auth?.kind !== 'embed' && (doc.tenantId || 'default') !== (req.auth?.tenantId || 'default')) {
+      res.status(403).json({ error: 'Cross-tenant access denied.' });
       return;
     }
     const perm = await checkRoomPermission(req.auth, doc.roomId, 'read', 'documents:read');
@@ -817,7 +879,8 @@ export function createApp() {
   // Pillar 2: DocSpace Rooms, Forms Submissions & AI Agents
   // ========================
   app.get('/api/rooms', requireAuth, async (req, res) => {
-    const allRooms = await listRooms();
+    const tenantId = req.auth?.tenantId || 'default';
+    const allRooms = await listRooms(tenantId);
     const visible = [];
     for (const r of allRooms) {
       const perm = await checkRoomPermission(req.auth, r.id, 'read', 'documents:read');
@@ -825,13 +888,14 @@ export function createApp() {
         visible.push({ ...r, currentUserRole: perm.role });
       }
     }
-    res.json({ rooms: visible });
+    res.json({ rooms: visible, tenantId });
   });
 
   app.post('/api/rooms', requireAuth, requireApiScope('rooms:manage'), async (req, res) => {
     try {
+      const tenantId = req.auth?.tenantId || 'default';
       const owner = req.auth?.user ? { name: req.auth.user.name, email: req.auth.user.email } : undefined;
-      const room = await createRoom(req.body, owner);
+      const room = await createRoom(req.body, owner, tenantId);
       res.status(201).json({ room });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });

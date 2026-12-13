@@ -1,0 +1,44 @@
+name: CI — Build, Test & Docker Verify
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix server
+          npm ci --prefix client
+
+      - name: Build server & client bundles
+        run: |
+          npm --prefix server run build
+          npm --prefix client run build
+
+      - name: Run unit & integration test suites
+        run: |
+          npm --prefix server run test
+          npm --prefix client run test
+
+      - name: Run 7-Pillar + Enterprise E2E Smoke Suite
+        run: node server/src/e2e.smoke.mjs
+
+  docker-verify:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Docker image (lightweight CI check)
+        run: docker build --build-arg INSTALL_LIBREOFFICE=false -t omnidocs-studio:ci .

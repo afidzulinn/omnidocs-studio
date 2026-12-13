@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new editor capability, formula, API endpoint, or integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: Describe the workflow or SaaS integration need this feature solves.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Outline the API, UI, or format behavior you envision.
+    validations:
+      required: true
+  - type: checkboxes
+    id: cleanroom
+    attributes:
+      label: Clean-Room Compliance
+      options:
+        - label: I confirm this proposal can be implemented using permissive open-source dependencies (no AGPL/GPL code copying).
+          required: true

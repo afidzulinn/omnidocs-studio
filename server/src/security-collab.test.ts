@@ -526,3 +526,83 @@ test('Enterprise Premium Suite: Compare, Mail Merge, PDF Merge/Split/Seal, Brand
     await srv.cleanup();
   }
 });
+
+test('Multi-Tenant SaaS Isolation: tenant provisioning, document/room isolation, and per-tenant branding', async () => {
+  const srv = await startTestServer();
+  try {
+    const owner = await login(srv.baseUrl, 'owner@omnidocs.local', 'admin123');
+    const adminAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` };
+
+    // 1. Provision two customer tenants
+    const tA = await fetch(`${srv.baseUrl}/api/tenants`, {
+      method: 'POST',
+      headers: adminAuth,
+      body: JSON.stringify({ id: 'acme-corp', name: 'Acme Corp', plan: 'enterprise' }),
+    });
+    assert.equal(tA.status, 201);
+
+    const tB = await fetch(`${srv.baseUrl}/api/tenants`, {
+      method: 'POST',
+      headers: adminAuth,
+      body: JSON.stringify({ id: 'nusantara-tech', name: 'Nusantara Tech', plan: 'enterprise' }),
+    });
+    assert.equal(tB.status, 201);
+
+    // 2. Register isolated users in each tenant
+    const userA = (await (await fetch(`${srv.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Alice Acme', email: 'alice@acme.local', password: 'password1', tenantId: 'acme-corp' }),
+    })).json()) as { token: string; user: { tenantId: string } };
+    assert.equal(userA.user.tenantId, 'acme-corp');
+
+    const userB = (await (await fetch(`${srv.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Budi Nusantara', email: 'budi@nusantara.local', password: 'password1', tenantId: 'nusantara-tech' }),
+    })).json()) as { token: string; user: { tenantId: string } };
+    assert.equal(userB.user.tenantId, 'nusantara-tech');
+
+    // 3. Alice creates a confidential doc in acme-corp
+    const docARes = await fetch(`${srv.baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userA.token}` },
+      body: JSON.stringify({ title: 'Acme Secret Plan', type: 'word' }),
+    });
+    assert.equal(docARes.status, 201);
+    const { document: docA } = (await docARes.json()) as { document: { id: string; tenantId: string } };
+    assert.equal(docA.tenantId, 'acme-corp');
+
+    // 4. Budi (nusantara-tech) CANNOT see docA in list or read it directly (403)
+    const listB = (await (await fetch(`${srv.baseUrl}/api/documents`, {
+      headers: { Authorization: `Bearer ${userB.token}` },
+    })).json()) as { documents: Array<{ id: string }> };
+    assert.equal(listB.documents.some((d) => d.id === docA.id), false);
+
+    const crossRead = await fetch(`${srv.baseUrl}/api/documents/${docA.id}`, {
+      headers: { Authorization: `Bearer ${userB.token}` },
+    });
+    assert.equal(crossRead.status, 403);
+
+    // 5. SaaS API Key with X-Tenant-ID scopes branding & documents cleanly per tenant
+    const keyRes = (await (await fetch(`${srv.baseUrl}/api/integration/keys`, {
+      method: 'POST',
+      headers: adminAuth,
+      body: JSON.stringify({ name: 'SaaS Platform Key', scopes: ['documents:read', 'documents:write'] }),
+    })).json()) as { key: { token: string } };
+
+    const setAcmeBrand = await fetch(`${srv.baseUrl}/api/enterprise/branding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${keyRes.key.token}`, 'X-Tenant-ID': 'acme-corp' },
+      body: JSON.stringify({ brandName: 'Acme Docs Portal' }),
+    });
+    assert.equal(setAcmeBrand.status, 200);
+
+    const acmeBrand = (await (await fetch(`${srv.baseUrl}/api/public/branding?tenantId=acme-corp`)).json()) as { branding: { brandName: string } };
+    const nusaBrand = (await (await fetch(`${srv.baseUrl}/api/public/branding?tenantId=nusantara-tech`)).json()) as { branding: { brandName: string } };
+    assert.equal(acmeBrand.branding.brandName, 'Acme Docs Portal');
+    assert.equal(nusaBrand.branding.brandName, 'OmniDocs Studio');
+  } finally {
+    await srv.cleanup();
+  }
+});

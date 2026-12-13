@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Mini SaaS Host Demo — Embedded OmniDocs Studio</title>
+  <script src="__OMNIDOCS_URL__/sdk/omnidocs-api.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, system-ui, sans-serif; background: #f1f5f9; color: #0f172a; height: 100vh; display: flex; flex-direction: column; }
+    header { background: #0f172a; color: #fff; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .badge { background: #2563eb; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+    main { flex: 1; display: grid; grid-template-columns: 310px 1fr; min-height: 0; }
+    aside { background: #fff; border-right: 1px solid #cbd5e1; padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .btn { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 7px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .btn.sec { background: #e2e8f0; color: #0f172a; }
+    .doc-item { border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 6px; }
+    #editor-host { padding: 12px; height: 100%; }
+    select { padding: 6px 8px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 12px; }
+    .log { font-family: monospace; font-size: 11px; background: #0f172a; color: #86efac; padding: 8px; border-radius: 6px; max-height: 150px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <strong>MySaaS CRM Portal</strong>
+      <span class="badge">Multi-Tenant OmniDocs Embed</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;font-size:12px;">
+      <label>Customer Tenant:</label>
+      <select id="tenantSelect" onchange="loadDocs()">
+        <option value="acme-corp">Acme Corporation (acme-corp)</option>
+        <option value="nusantara-tech">Nusantara Tech (nusantara-tech)</option>
+      </select>
+      <label>Mode:</label>
+      <select id="modeSelect">
+        <option value="edit">Edit Mode (Signed JWT)</option>
+        <option value="view">View-Only (Strict Lock)</option>
+      </select>
+    </div>
+  </header>
+
+  <main>
+    <aside>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn" onclick="createDoc('word')">+ DOCX</button>
+        <button class="btn" onclick="createDoc('cell')">+ XLSX</button>
+        <button class="btn" onclick="createDoc('slide')">+ PPTX</button>
+        <button class="btn" onclick="createDoc('pdf')">+ PDF</button>
+      </div>
+      <div>
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:6px;">
+          Tenant Documents
+        </div>
+        <div id="docList"></div>
+      </div>
+      <div>
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#64748b;margin-bottom:6px;">
+          Live Webhook Sync Log
+        </div>
+        <div id="webhookLog" class="log">Waiting for document.saved webhook...</div>
+      </div>
+    </aside>
+
+    <section id="editor-host">
+      <div id="omnidocs-container" style="height:100%;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:14px;">
+        Select or create a tenant document on the left to launch the embedded in-browser editor.
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let activeEditor = null;
+    const tenant = () => document.getElementById('tenantSelect').value;
+    const mode = () => document.getElementById('modeSelect').value;
+
+    async function loadDocs() {
+      const res = await fetch('/api/saas/documents?tenantId=' + encodeURIComponent(tenant()));
+      const data = await res.json();
+      const box = document.getElementById('docList');
+      if (!data.documents || data.documents.length === 0) {
+        box.innerHTML = '<div style="font-size:12px;color:#94a3b8;">No documents in this tenant yet. Create one above!</div>';
+        return;
+      }
+      box.innerHTML = data.documents.map(d => `
+        <div class="doc-item">
+          <div><strong>${d.title}</strong><div style="font-size:10px;color:#64748b;">.${d.extension}</div></div>
+          <button class="btn sec" onclick="openDoc('${d.id}')">Open</button>
+        </div>
+      `).join('');
+    }
+
+    async function createDoc(type) {
+      const title = prompt('Document title:', tenant() + ' ' + type.toUpperCase());
+      if (!title) return;
+      const res = await fetch('/api/saas/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId: tenant(), title, type }),
+      });
+      const { document: doc } = await res.json();
+      await loadDocs();
+      if (doc && doc.id) openDoc(doc.id);
+    }
+
+    async function openDoc(docId) {
+      const res = await fetch('/api/saas/embed-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenantId: tenant(), docId, mode: mode(), userName: tenant() + ' User' }),
+      });
+      const { token } = await res.json();
+      if (activeEditor) activeEditor.destroy();
+      activeEditor = new window.OmniDocsAPI.DocEditor('omnidocs-container', {
+        serverUrl: '__OMNIDOCS_URL__',
+        documentId: docId,
+        mode: mode(),
+        token,
+        height: '100%',
+        events: {
+          onDocumentSaved: () => refreshWebhooks(),
+        },
+      });
+    }
+
+    async function refreshWebhooks() {
+      const res = await fetch('/api/saas/webhooks');
+      const { logs } = await res.json();
+      if (logs.length > 0) {
+        document.getElementById('webhookLog').textContent = logs
+          .map(l => `[${l.receivedAt.slice(11,19)}] ${l.event} -> ${l.docTitle}${l.syncedFile ? ' (synced ' + l.syncedFile + ')' : ''}`)
+          .join('\n');
+      }
+    }
+
+    loadDocs();
+    setInterval(refreshWebhooks, 4000);
+  </script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 import { v4 as uuid } from 'uuid';
 import { getDb } from './db.js';
-import type { AuditLogEntry, WorkspaceBranding } from './types.js';
+import type { AuditLogEntry, TenantRecord, WorkspaceBranding } from './types.js';
 
 const DEFAULT_BRANDING: WorkspaceBranding = {
   brandName: 'OmniDocs Studio',
@@ -12,7 +12,46 @@ const DEFAULT_BRANDING: WorkspaceBranding = {
   enterpriseFeaturesEnabled: true,
 };
 
+export function listTenants(): TenantRecord[] {
+  const db = getDb();
+  const rows = db.prepare('SELECT id, name, plan, created_at FROM tenants ORDER BY created_at ASC').all() as Array<
+    Record<string, unknown>
+  >;
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    plan: (r.plan as TenantRecord['plan']) || 'enterprise',
+    createdAt: String(r.created_at),
+  }));
+}
+
+export function createTenant(input: { id: string; name: string; plan?: TenantRecord['plan'] }): TenantRecord {
+  const db = getDb();
+  const id = input.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!id || id.length < 2) throw new Error('Tenant id must be at least 2 alphanumeric/hyphen characters.');
+  const name = input.name.trim() || id;
+  const plan = input.plan || 'enterprise';
+  const now = new Date().toISOString();
+
+  db.prepare('INSERT OR IGNORE INTO tenants (id, name, plan, created_at) VALUES (?, ?, ?, ?)').run(
+    id,
+    name,
+    plan,
+    now
+  );
+
+  // Auto-provision a default collaboration room for this tenant
+  const roomId = `room-${id}-main`;
+  db.prepare(
+    `INSERT OR IGNORE INTO rooms (id, tenant_id, name, description, room_type, color, share_token, created_at)
+     VALUES (?, ?, ?, ?, 'collaboration', '#2563eb', ?, ?)`
+  ).run(roomId, id, `${name} Workspace`, `Primary workspace for ${name}`, `share-${id}-${uuid().slice(0, 6)}`, now);
+
+  return { id, name, plan, createdAt: now };
+}
+
 export function recordAuditEvent(entry: {
+  tenantId?: string;
   actor: string;
   actorEmail?: string;
   action: string;
@@ -23,11 +62,13 @@ export function recordAuditEvent(entry: {
   const db = getDb();
   const id = `aud-${uuid().slice(0, 10)}`;
   const createdAt = new Date().toISOString();
+  const tenantId = entry.tenantId || 'default';
   db.prepare(
-    `INSERT INTO audit_logs (id, actor, actor_email, action, target_type, target_id, details, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO audit_logs (id, tenant_id, actor, actor_email, action, target_type, target_id, details, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
+    tenantId,
     entry.actor || 'System',
     entry.actorEmail || '',
     entry.action,
@@ -37,10 +78,12 @@ export function recordAuditEvent(entry: {
     createdAt
   );
 
-  // Keep audit log bounded to last 2000 events
+  // Keep audit log bounded to last 2000 events per tenant
   db.prepare(
-    `DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY created_at DESC, rowid DESC LIMIT 2000)`
-  ).run();
+    `DELETE FROM audit_logs WHERE tenant_id = ? AND id NOT IN (
+       SELECT id FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 2000
+     )`
+  ).run(tenantId, tenantId);
 
   return {
     id,
@@ -54,11 +97,11 @@ export function recordAuditEvent(entry: {
   };
 }
 
-export function listAuditLogs(limit = 100): AuditLogEntry[] {
+export function listAuditLogs(limit = 100, tenantId = 'default'): AuditLogEntry[] {
   const db = getDb();
   const rows = db
-    .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC, rowid DESC LIMIT ?')
-    .all(Math.max(1, Math.min(limit, 500))) as Array<Record<string, unknown>>;
+    .prepare('SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+    .all(tenantId, Math.max(1, Math.min(limit, 500))) as Array<Record<string, unknown>>;
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -72,11 +115,15 @@ export function listAuditLogs(limit = 100): AuditLogEntry[] {
   }));
 }
 
-export function getBrandingConfig(): WorkspaceBranding {
+function brandingKey(tenantId: string): string {
+  return tenantId === 'default' ? 'branding' : `branding:${tenantId}`;
+}
+
+export function getBrandingConfig(tenantId = 'default'): WorkspaceBranding {
   const db = getDb();
-  const row = db.prepare("SELECT value_json FROM workspace_settings WHERE key = 'branding'").get() as
-    | { value_json?: string }
-    | undefined;
+  const row = db
+    .prepare('SELECT value_json FROM workspace_settings WHERE key = ?')
+    .get(brandingKey(tenantId)) as { value_json?: string } | undefined;
   if (!row?.value_json) return { ...DEFAULT_BRANDING };
   try {
     return { ...DEFAULT_BRANDING, ...(JSON.parse(row.value_json) as Partial<WorkspaceBranding>) };
@@ -85,17 +132,17 @@ export function getBrandingConfig(): WorkspaceBranding {
   }
 }
 
-export function updateBrandingConfig(patch: Partial<WorkspaceBranding>): WorkspaceBranding {
+export function updateBrandingConfig(patch: Partial<WorkspaceBranding>, tenantId = 'default'): WorkspaceBranding {
   const db = getDb();
   const next: WorkspaceBranding = {
-    ...getBrandingConfig(),
+    ...getBrandingConfig(tenantId),
     ...patch,
   };
   db.prepare(
     `INSERT INTO workspace_settings (key, value_json, updated_at)
-     VALUES ('branding', ?, ?)
+     VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(JSON.stringify(next), new Date().toISOString());
+  ).run(brandingKey(tenantId), JSON.stringify(next), new Date().toISOString());
   return next;
 }
 

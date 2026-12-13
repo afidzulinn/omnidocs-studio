@@ -15,8 +15,16 @@ function createSchema(db: DatabaseSync): void {
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
 
+    CREATE TABLE IF NOT EXISTS tenants (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      plan TEXT NOT NULL DEFAULT 'enterprise',
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
       name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
@@ -26,6 +34,7 @@ function createSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS rooms (
       id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       room_type TEXT NOT NULL DEFAULT 'collaboration',
@@ -46,6 +55,7 @@ function createSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS documents (
       id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
       title TEXT NOT NULL,
       type TEXT NOT NULL,
       extension TEXT NOT NULL,
@@ -85,6 +95,7 @@ function createSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
       name TEXT NOT NULL,
       prefix TEXT NOT NULL,
       token TEXT NOT NULL UNIQUE,
@@ -94,6 +105,7 @@ function createSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS webhooks (
       id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
       url TEXT NOT NULL,
       events_json TEXT NOT NULL,
       active INTEGER NOT NULL DEFAULT 1,
@@ -104,6 +116,7 @@ function createSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
       actor TEXT NOT NULL,
       actor_email TEXT NOT NULL DEFAULT '',
       action TEXT NOT NULL,
@@ -126,6 +139,23 @@ function createSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_room_members_email ON room_members(email);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
   `);
+
+  // Safe non-destructive migration for pre-existing SQLite databases missing tenant_id columns
+  const tablesWithTenant = ['users', 'rooms', 'documents', 'api_keys', 'webhooks', 'audit_logs'];
+  for (const tbl of tablesWithTenant) {
+    const cols = db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'tenant_id')) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'`);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_documents_tenant ON documents(tenant_id);
+    CREATE INDEX IF NOT EXISTS idx_rooms_tenant ON rooms(tenant_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_logs(tenant_id, created_at DESC);
+  `);
+  db.prepare(
+    "INSERT OR IGNORE INTO tenants (id, name, plan, created_at) VALUES ('default', 'Default Workspace', 'enterprise', ?)"
+  ).run(new Date().toISOString());
 }
 
 export function getDb(): DatabaseSync {

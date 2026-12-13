@@ -62,6 +62,7 @@ function b64urlDecode(input: string): string {
 
 export interface JwtPayload {
   sub: string;
+  tenantId: string;
   email: string;
   name: string;
   globalRole: 'admin' | 'member';
@@ -128,6 +129,7 @@ export function signJwt(user: AuthUser, ttlSeconds = JWT_TTL_SECONDS): string {
   const now = Math.floor(Date.now() / 1000);
   const payloadObj: JwtPayload = {
     sub: user.id,
+    tenantId: user.tenantId || 'default',
     email: user.email,
     name: user.name,
     globalRole: user.globalRole,
@@ -170,6 +172,7 @@ export function verifyJwt(token: string): JwtPayload | null {
 function mapUser(row: Record<string, unknown>): AuthUser {
   return {
     id: String(row.id),
+    tenantId: String(row.tenant_id || 'default'),
     name: String(row.name),
     email: String(row.email),
     globalRole: row.global_role === 'admin' ? 'admin' : 'member',
@@ -202,12 +205,14 @@ export function registerUser(input: {
   name: string;
   email: string;
   password: string;
+  tenantId?: string;
 }): { user: AuthUser; token: string } {
   ensureAuthUsers();
   ensureRoomsSeeded();
   const db = getDb();
   const email = input.email.trim().toLowerCase();
   const name = input.name.trim();
+  const tenantId = (input.tenantId || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'default';
 
   if (!name || name.length < 2) throw new Error('Name must be at least 2 characters.');
   if (!email || !email.includes('@')) throw new Error('Valid email address is required.');
@@ -219,15 +224,31 @@ export function registerUser(input: {
   const id = `u-${uuid().slice(0, 8)}`;
   const now = new Date().toISOString();
   db.prepare(
-    'INSERT INTO users (id, name, email, password_hash, global_role, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(id, name, email, hashPassword(input.password), 'member', now);
+    'INSERT OR IGNORE INTO tenants (id, name, plan, created_at) VALUES (?, ?, ?, ?)'
+  ).run(tenantId, tenantId === 'default' ? 'Default Workspace' : tenantId, 'enterprise', now);
 
-  // Add newly registered users as editor in the default collaboration room and viewer in public room
   db.prepare(
-    'INSERT OR IGNORE INTO room_members (id, room_id, user_id, name, email, role) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(uuid(), 'room-collab', id, name, email, 'editor');
+    'INSERT INTO users (id, tenant_id, name, email, password_hash, global_role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(id, tenantId, name, email, hashPassword(input.password), 'member', now);
 
-  const user: AuthUser = { id, name, email, globalRole: 'member', createdAt: now };
+  if (tenantId === 'default') {
+    // Add newly registered default-tenant users as editor in default collaboration room
+    db.prepare(
+      'INSERT OR IGNORE INTO room_members (id, room_id, user_id, name, email, role) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(uuid(), 'room-collab', id, name, email, 'editor');
+  } else {
+    // Ensure tenant has a default collaboration room and grant this user admin/editor access
+    const tRoomId = `room-${tenantId}-main`;
+    db.prepare(
+      `INSERT OR IGNORE INTO rooms (id, tenant_id, name, description, room_type, color, share_token, created_at)
+       VALUES (?, ?, ?, ?, 'collaboration', '#2563eb', ?, ?)`
+    ).run(tRoomId, tenantId, `${tenantId} Workspace`, 'Tenant collaboration room', `share-${tenantId}-${uuid().slice(0, 6)}`, now);
+    db.prepare(
+      'INSERT OR IGNORE INTO room_members (id, room_id, user_id, name, email, role) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(uuid(), tRoomId, id, name, email, 'admin');
+  }
+
+  const user: AuthUser = { id, tenantId, name, email, globalRole: 'member', createdAt: now };
   return { user, token: signJwt(user) };
 }
 

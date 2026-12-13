@@ -89,6 +89,7 @@ function hydrateRoom(row: Record<string, unknown>): DocSpaceRoom {
 
   return {
     id: String(row.id),
+    tenantId: String(row.tenant_id || 'default'),
     name: String(row.name),
     description: String(row.description || ''),
     roomType: row.room_type as RoomType,
@@ -103,10 +104,12 @@ export function ensureRoomsSeeded(): void {
   seedRoomsIfNeeded();
 }
 
-export async function listRooms(): Promise<DocSpaceRoom[]> {
+export async function listRooms(tenantId = 'default'): Promise<DocSpaceRoom[]> {
   seedRoomsIfNeeded();
   const db = getDb();
-  const rows = db.prepare('SELECT * FROM rooms ORDER BY created_at DESC').all() as Array<Record<string, unknown>>;
+  const rows = db
+    .prepare('SELECT * FROM rooms WHERE tenant_id = ? ORDER BY created_at DESC')
+    .all(tenantId) as Array<Record<string, unknown>>;
   return rows.map(hydrateRoom);
 }
 
@@ -147,7 +150,8 @@ export async function createRoom(
     roomType?: RoomType;
     color?: string;
   },
-  owner?: { name: string; email: string }
+  owner?: { name: string; email: string },
+  tenantId = 'default'
 ): Promise<DocSpaceRoom> {
   seedRoomsIfNeeded();
   const db = getDb();
@@ -160,8 +164,8 @@ export async function createRoom(
   const color = input.color || '#2563eb';
 
   db.prepare(
-    'INSERT INTO rooms (id, name, description, room_type, color, share_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(id, name, description, roomType, color, shareToken, now);
+    'INSERT INTO rooms (id, tenant_id, name, description, room_type, color, share_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(id, tenantId, name, description, roomType, color, shareToken, now);
 
   const memberName = owner?.name || 'Workspace Owner';
   const memberEmail = (owner?.email || 'owner@omnidocs.local').toLowerCase();

@@ -37,9 +37,17 @@ export interface VersionDiffResult {
 
 export interface AuthUser {
   id: string;
+  tenantId: string;
   name: string;
   email: string;
   globalRole: 'admin' | 'member';
+  createdAt: string;
+}
+
+export interface TenantRecord {
+  id: string;
+  name: string;
+  plan: 'starter' | 'business' | 'enterprise';
   createdAt: string;
 }
 
@@ -212,6 +220,7 @@ export type StudioContent = WordContent | CellContent | SlideContent | PdfConten
 
 export interface StudioDocumentMeta {
   id: string;
+  tenantId?: string;
   title: string;
   type: DocumentType;
   extension: string;
@@ -261,6 +270,7 @@ export interface RoomMember {
 
 export interface DocSpaceRoom {
   id: string;
+  tenantId?: string;
   name: string;
   description: string;
   roomType: RoomType;

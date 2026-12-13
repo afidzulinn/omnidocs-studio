@@ -89,6 +89,7 @@ function hydrateDocumentMeta(row: Record<string, unknown>): StudioDocumentMeta {
   const id = String(row.id);
   return {
     id,
+    tenantId: String(row.tenant_id || 'default'),
     title: String(row.title),
     type: row.type as DocumentType,
     extension: String(row.extension),
@@ -213,11 +214,26 @@ export async function ensureStorage(): Promise<void> {
   }
 }
 
-export async function listDocuments(roomId?: string): Promise<StudioDocumentMeta[]> {
+export async function listDocuments(roomId?: string, tenantId?: string): Promise<StudioDocumentMeta[]> {
   const db = getDb();
-  const rows = roomId
-    ? (db.prepare('SELECT * FROM documents WHERE room_id = ? ORDER BY updated_at DESC').all(roomId) as Array<Record<string, unknown>>)
-    : (db.prepare('SELECT * FROM documents ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>);
+  let rows: Array<Record<string, unknown>>;
+  if (roomId && tenantId) {
+    rows = db
+      .prepare('SELECT * FROM documents WHERE room_id = ? AND tenant_id = ? ORDER BY updated_at DESC')
+      .all(roomId, tenantId) as Array<Record<string, unknown>>;
+  } else if (roomId) {
+    rows = db
+      .prepare('SELECT * FROM documents WHERE room_id = ? ORDER BY updated_at DESC')
+      .all(roomId) as Array<Record<string, unknown>>;
+  } else if (tenantId) {
+    rows = db
+      .prepare('SELECT * FROM documents WHERE tenant_id = ? ORDER BY updated_at DESC')
+      .all(tenantId) as Array<Record<string, unknown>>;
+  } else {
+    rows = db
+      .prepare('SELECT * FROM documents ORDER BY updated_at DESC')
+      .all() as Array<Record<string, unknown>>;
+  }
   return rows.map(hydrateDocumentMeta);
 }
 
@@ -249,10 +265,12 @@ export async function createDocument(opts: {
   extension?: string;
   roomId?: string;
   author?: string;
+  tenantId?: string;
 }): Promise<StudioDocument> {
   const db = getDb();
   const id = uuid();
   const now = new Date().toISOString();
+  const tenantId = opts.tenantId || 'default';
   const defaultExt: Record<DocumentType, string> = {
     word: 'docx',
     cell: 'xlsx',
@@ -262,7 +280,9 @@ export async function createDocument(opts: {
   };
   const ext = (opts.extension || defaultExt[opts.type]).toLowerCase();
   const title = (opts.title || `Untitled ${opts.type.toUpperCase()}`).trim();
-  const roomId = opts.roomId || (opts.type === 'form' ? 'room-forms' : 'room-collab');
+  const roomId =
+    opts.roomId ||
+    (tenantId !== 'default' ? `room-${tenantId}-main` : opts.type === 'form' ? 'room-forms' : 'room-collab');
 
   let content: StudioContent;
   let sizeBytes = 0;
@@ -288,9 +308,9 @@ export async function createDocument(opts: {
 
   db.prepare(
     `INSERT INTO documents
-      (id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
-  ).run(id, title, opts.type, ext, roomId, now, now, sizeBytes, JSON.stringify(content));
+      (id, tenant_id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
+  ).run(id, tenantId, title, opts.type, ext, roomId, now, now, sizeBytes, JSON.stringify(content));
 
   insertVersionSnapshot({
     documentId: id,
@@ -308,7 +328,8 @@ export async function importUploadedDocument(
   filename: string,
   buffer: Buffer,
   roomId?: string,
-  author?: string
+  author?: string,
+  tenantId = 'default'
 ): Promise<StudioDocument> {
   const db = getDb();
   const id = uuid();
@@ -349,11 +370,12 @@ export async function importUploadedDocument(
     await getBlobStore().put(pdfBlobKey(id), buffer, 'application/pdf');
   }
 
+  const targetRoomId = roomId || (tenantId !== 'default' ? `room-${tenantId}-main` : 'room-collab');
   db.prepare(
     `INSERT INTO documents
-      (id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
-  ).run(id, title, spec.type, spec.ext, roomId || 'room-collab', now, now, buffer.length, JSON.stringify(content));
+      (id, tenant_id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
+  ).run(id, tenantId, title, spec.type, spec.ext, targetRoomId, now, now, buffer.length, JSON.stringify(content));
 
   insertVersionSnapshot({
     documentId: id,
