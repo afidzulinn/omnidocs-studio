@@ -5,6 +5,7 @@ import {
   Packer,
   Paragraph,
   TextRun,
+  ImageRun,
   HeadingLevel,
   AlignmentType,
   Table,
@@ -16,7 +17,7 @@ import {
   PageNumber,
   BorderStyle,
 } from 'docx';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 import type { WordContent } from '../types.js';
 
 export function createDefaultWordContent(title = 'Untitled Document'): WordContent {
@@ -143,14 +144,50 @@ function parseAlign(attrs: string): (typeof AlignmentType)[keyof typeof Alignmen
 
 export async function exportWordToDocx(content: WordContent): Promise<Buffer> {
   const children: Array<Paragraph | Table> = [];
-  const blockRegex = /<(h1|h2|h3|h4|p|blockquote|pre|ul|ol|table)([^>]*)>([\s\S]*?)<\/\1>/gi;
+  const blockRegex = /<(h1|h2|h3|h4|p|blockquote|pre|ul|ol|table)([^>]*)>([\s\S]*?)<\/\1>|<img([^>]*?)\/?>/gi;
   let match: RegExpExecArray | null;
 
+  const tryCreateImageParagraph = (attrs: string): Paragraph | null => {
+    const srcMatch = attrs.match(/src=["'](data:image\/(png|jpeg|jpg|gif);base64,([^"']+))["']/i);
+    if (!srcMatch) return null;
+    try {
+      const imgType = srcMatch[2].toLowerCase() === 'jpeg' ? 'jpg' : (srcMatch[2].toLowerCase() as 'png' | 'jpg' | 'gif');
+      const data = Buffer.from(srcMatch[3], 'base64');
+      return new Paragraph({
+        children: [
+          new ImageRun({
+            type: imgType,
+            data,
+            transformation: { width: 420, height: 240 },
+          }),
+        ],
+        spacing: { before: 120, after: 120 },
+      });
+    } catch {
+      return null;
+    }
+  };
+
   while ((match = blockRegex.exec(content.html)) !== null) {
+    if (match[4] !== undefined) {
+      const imgPara = tryCreateImageParagraph(match[4]);
+      if (imgPara) children.push(imgPara);
+      continue;
+    }
     const tag = match[1].toLowerCase();
     const attrs = match[2] || '';
     const inner = match[3] || '';
     const alignment = parseAlign(attrs);
+
+    // Check for embedded base64 images nested inside <p>
+    if (tag === 'p' && /<img[^>]+src=["']data:image\//i.test(inner)) {
+      const imgTag = inner.match(/<img([^>]*?)\/?>/i);
+      if (imgTag) {
+        const imgPara = tryCreateImageParagraph(imgTag[1]);
+        if (imgPara) children.push(imgPara);
+      }
+      if (!stripTags(inner).trim()) continue;
+    }
 
     if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4') {
       const levelMap = {
@@ -245,6 +282,24 @@ export async function exportWordToDocx(content: WordContent): Promise<Buffer> {
     }
   }
 
+  if (content.footnotes && content.footnotes.length > 0) {
+    children.push(
+      new Paragraph({
+        heading: HeadingLevel.HEADING_3,
+        children: [new TextRun({ text: 'Footnotes', bold: true })],
+        spacing: { before: 320, after: 100 },
+      })
+    );
+    content.footnotes.forEach((fn, i) => {
+      children.push(
+        new Paragraph({
+          children: [new TextRun({ text: `[${i + 1}] ${fn.text}`, size: 18, color: '475569' })],
+          spacing: { after: 60 },
+        })
+      );
+    });
+  }
+
   if (children.length === 0) {
     children.push(new Paragraph({ children: [new TextRun({ text: stripTags(content.html) || ' ' })] }));
   }
@@ -255,6 +310,10 @@ export async function exportWordToDocx(content: WordContent): Promise<Buffer> {
     sections: [
       {
         properties: {
+          column:
+            content.columns && content.columns > 1
+              ? { count: content.columns, space: 708, equalWidth: true }
+              : undefined,
           page: {
             margin: {
               top: mmToTwip(content.margins.top),
@@ -417,9 +476,20 @@ export async function exportWordToPdf(content: WordContent, title: string): Prom
     }
   }
 
-  // Stamp header & page numbers
+  // Stamp header, page numbers & enterprise watermark
   const pages = pdfDoc.getPages();
   pages.forEach((p, idx) => {
+    if (content.watermarkText) {
+      p.drawText(content.watermarkText.replace(/[^\x20-\x7E]/g, ' ').toUpperCase(), {
+        x: pageWidth * 0.18,
+        y: pageHeight * 0.42,
+        size: 46,
+        font: boldFont,
+        color: rgb(0.75, 0.78, 0.84),
+        opacity: 0.28,
+        rotate: degrees(35),
+      });
+    }
     if (content.headerText) {
       p.drawText(content.headerText.replace(/[^\x20-\x7E]/g, ' '), {
         x: marginX,

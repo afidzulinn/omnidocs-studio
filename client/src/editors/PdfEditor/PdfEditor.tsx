@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
+  ArrowDown,
+  ArrowUp,
   Download,
   EyeOff,
   FilePlus2,
@@ -9,15 +11,18 @@ import {
   MousePointer2,
   PenTool,
   RotateCw,
+  Scissors,
+  ShieldCheck,
   Signature,
+  Stamp,
   StickyNote,
   Trash2,
   Type,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { PdfAnnotation, PdfAnnotationType, PdfContent } from '../../types';
-import { getRawPdfUrl } from '../../api';
+import type { PdfAnnotation, PdfAnnotationType, PdfContent, StudioDocument } from '../../types';
+import { getRawPdfUrl, sealPdfApi, splitPdfApi } from '../../api';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -26,11 +31,13 @@ interface Props {
   content: PdfContent;
   onChange: (next: PdfContent) => void;
   onExport: (format: string) => void;
+  onCreatedDoc?: (doc: StudioDocument) => void;
+  readOnly?: boolean;
 }
 
 type ToolMode = 'select' | PdfAnnotationType;
 
-export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport }) => {
+export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport, onCreatedDoc, readOnly = false }) => {
   const [activePage, setActivePage] = useState(1);
   const [zoom, setZoom] = useState(1.15);
   const [tool, setTool] = useState<ToolMode>('select');
@@ -40,6 +47,7 @@ export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [draftStroke, setDraftStroke] = useState<Array<{ x: number; y: number }>>([]);
   const [draftBox, setDraftBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -123,7 +131,7 @@ export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport 
   };
 
   const handleOverlayMouseDown = (e: React.MouseEvent) => {
-    if (tool === 'select') return;
+    if (readOnly || tool === 'select') return;
     const start = getNormPoint(e);
 
     if (tool === 'text' || tool === 'note') {
@@ -231,7 +239,9 @@ export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport 
       {/* PDF Toolbar */}
       <div className="bg-white border-b border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1">
-          <PdfToolBtn active={tool === 'select'} onClick={() => setTool('select')} icon={<MousePointer2 className="w-4 h-4" />} label="Select" />
+          {!readOnly && (
+            <>
+              <PdfToolBtn active={tool === 'select'} onClick={() => setTool('select')} icon={<MousePointer2 className="w-4 h-4" />} label="Select" />
           <PdfToolBtn active={tool === 'highlight'} onClick={() => setTool('highlight')} icon={<Highlighter className="w-4 h-4" />} label="Highlight" />
           <PdfToolBtn active={tool === 'text'} onClick={() => setTool('text')} icon={<Type className="w-4 h-4" />} label="Text" />
           <PdfToolBtn active={tool === 'note'} onClick={() => setTool('note')} icon={<StickyNote className="w-4 h-4" />} label="Note" />
@@ -270,6 +280,62 @@ export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport 
           >
             <FilePlus2 className="w-4 h-4" /> + Page
           </button>
+          <button
+            onClick={() => {
+              const wm = window.prompt('Enterprise Watermark text (leave empty to clear):', content.watermarkText || 'CONFIDENTIAL');
+              if (wm !== null) onChange({ ...content, watermarkText: wm.trim() });
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded ${
+              content.watermarkText ? 'bg-amber-100 text-amber-800' : 'hover:bg-slate-100 text-slate-700'
+            }`}
+            title="Apply Enterprise Diagonal Watermark"
+          >
+            <Stamp className="w-4 h-4" /> Watermark
+          </button>
+          <button
+            onClick={async () => {
+              const pagesStr = window.prompt(`Extract pages (comma-separated, e.g. 1 or 1,2):`, String(activePage));
+              if (!pagesStr) return;
+              const nums = pagesStr
+                .split(',')
+                .map((s) => Number(s.trim()))
+                .filter((n) => Number.isInteger(n) && n >= 1);
+              if (nums.length === 0) return;
+              try {
+                const created = await splitPdfApi(docId, nums);
+                setStatusMsg(`Extracted pages [${nums.join(',')}] into "${created.title}.pdf"`);
+                onCreatedDoc?.(created);
+              } catch (err) {
+                setStatusMsg(`Split error: ${(err as Error).message}`);
+              }
+            }}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded hover:bg-slate-100 text-slate-700"
+            title="Split / Extract Pages into new PDF"
+          >
+            <Scissors className="w-4 h-4" /> Split
+          </button>
+          <button
+            onClick={async () => {
+              const reason = window.prompt('Digital Seal reason:', 'Approved & verified for release');
+              if (reason === null) return;
+              try {
+                const res = await sealPdfApi(docId, { reason });
+                onChange(res.document.content as PdfContent);
+                setStatusMsg(`Digitally sealed! Cert FP: ${res.seal.certificateFingerprint.slice(0, 16)}...`);
+              } catch (err) {
+                setStatusMsg(`Seal error: ${(err as Error).message}`);
+              }
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded font-medium ${
+              content.digitalSeal ? 'bg-emerald-100 text-emerald-800' : 'hover:bg-slate-100 text-emerald-700'
+            }`}
+            title="Apply Cryptographic SHA-256 Digital Verification Seal"
+          >
+            <ShieldCheck className="w-4 h-4" /> {content.digitalSeal ? 'Sealed' : 'Digital Seal'}
+          </button>
+            </>
+          )}
+          {readOnly && <span className="text-amber-700 font-semibold px-2">View-Only PDF Mode</span>}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -288,27 +354,110 @@ export const PdfEditor: React.FC<Props> = ({ docId, content, onChange, onExport 
 
       {/* Main 3-Pane PDF View */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Page Thumbnails Sidebar */}
-        <aside className="w-44 shrink-0 bg-white border-r border-slate-200 p-2.5 overflow-y-auto space-y-2">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
-            Pages ({pageList.length})
-          </div>
-          {pageList.map((p) => (
-            <div
-              key={p}
-              onClick={() => setActivePage(p)}
-              className={`flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer text-xs ${
-                p === activePage
-                  ? 'border-rose-500 bg-rose-50 text-rose-700 font-semibold'
-                  : 'border-slate-200 hover:bg-slate-50 text-slate-700'
-              }`}
-            >
-              <span>Page {p}</span>
-              <span className="text-[10px] text-slate-400">
-                {content.annotations.filter((a) => a.page === p).length} ann
-              </span>
+        {/* Page Thumbnails + Reorder + AcroForm Fields Sidebar */}
+        <aside className="w-56 shrink-0 bg-white border-r border-slate-200 p-2.5 overflow-y-auto space-y-3">
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1">
+              Pages ({pageList.length})
             </div>
-          ))}
+            {(content.pageOrder && content.pageOrder.length === pageList.length ? content.pageOrder : pageList).map((p, idx, arr) => (
+              <div
+                key={p}
+                onClick={() => setActivePage(p)}
+                className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border cursor-pointer text-xs ${
+                  p === activePage
+                    ? 'border-rose-500 bg-rose-50 text-rose-700 font-semibold'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                <span>Page {p}</span>
+                <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                  {idx > 0 && (
+                    <button
+                      onClick={() => {
+                        const next = [...arr];
+                        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                        onChange({ ...content, pageOrder: next });
+                      }}
+                      className="p-0.5 text-slate-400 hover:text-slate-700"
+                      title="Move page up"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                    </button>
+                  )}
+                  {idx < arr.length - 1 && (
+                    <button
+                      onClick={() => {
+                        const next = [...arr];
+                        [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                        onChange({ ...content, pageOrder: next });
+                      }}
+                      className="p-0.5 text-slate-400 hover:text-slate-700"
+                      title="Move page down"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                    </button>
+                  )}
+                  <span className="text-[10px] text-slate-400 ml-0.5">
+                    {content.annotations.filter((a) => a.page === p).length}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {content.acroFormFields && content.acroFormFields.length > 0 && (
+            <div className="pt-2.5 border-t border-slate-200 space-y-2 text-xs">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-600">
+                Native AcroForm Fields
+              </div>
+              {content.acroFormFields.map((f, idx) => (
+                <div key={f.name} className="space-y-1">
+                  <label className="block text-[11px] font-medium text-slate-700">{f.name}</label>
+                  {f.type === 'checkbox' ? (
+                    <label className="inline-flex items-center gap-1.5 text-[11px]">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(f.value)}
+                        onChange={(e) => {
+                          const next = [...(content.acroFormFields || [])];
+                          next[idx] = { ...f, value: e.target.checked };
+                          onChange({ ...content, acroFormFields: next });
+                        }}
+                      />
+                      <span>Checked</span>
+                    </label>
+                  ) : (
+                    <input
+                      value={String(f.value ?? '')}
+                      onChange={(e) => {
+                        const next = [...(content.acroFormFields || [])];
+                        next[idx] = { ...f, value: e.target.value };
+                        onChange({ ...content, acroFormFields: next });
+                      }}
+                      placeholder={`Fill ${f.name}...`}
+                      className="w-full border border-slate-200 rounded px-2 py-1 text-[11px]"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {content.digitalSeal && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[10px] text-emerald-900 space-y-0.5">
+              <div className="font-bold flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" /> Verified Digital Seal
+              </div>
+              <div>Signer: {content.digitalSeal.signerName}</div>
+              <div className="font-mono truncate">FP: {content.digitalSeal.certificateFingerprint}</div>
+              <div className="font-mono truncate">SHA256: {content.digitalSeal.sha256.slice(0, 18)}...</div>
+            </div>
+          )}
+
+          {statusMsg && (
+            <div className="p-2 rounded bg-slate-100 text-[11px] text-slate-700">{statusMsg}</div>
+          )}
         </aside>
 
         {/* Center PDF Canvas + Annotation Layer */}

@@ -14,6 +14,39 @@ export interface VersionEntry {
   label: string;
   savedAt: string;
   sizeBytes: number;
+  author?: string;
+  hasSnapshot?: boolean;
+}
+
+export interface VersionSnapshot extends VersionEntry {
+  documentId: string;
+  content: StudioContent;
+}
+
+export interface VersionDiffLine {
+  type: 'equal' | 'add' | 'remove';
+  text: string;
+}
+
+export interface VersionDiffResult {
+  version: VersionSnapshot;
+  compareLabel: string;
+  summary: { added: number; removed: number; unchanged: number };
+  lines: VersionDiffLine[];
+}
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  globalRole: 'admin' | 'member';
+  createdAt: string;
+}
+
+export interface CollaboratorPresence {
+  name: string;
+  color: string;
+  canWrite: boolean;
 }
 
 export interface WordContent {
@@ -24,6 +57,10 @@ export interface WordContent {
   headerText: string;
   footerText: string;
   showPageNumbers: boolean;
+  columns?: 1 | 2 | 3;
+  watermarkText?: string;
+  trackChanges?: boolean;
+  footnotes?: Array<{ id: string; text: string }>;
 }
 
 export interface CellStyle {
@@ -42,6 +79,15 @@ export interface CellData {
   style?: CellStyle;
 }
 
+export interface ConditionalRule {
+  id: string;
+  range: string;
+  operator: 'gt' | 'lt' | 'eq' | 'contains';
+  value: string;
+  bg: string;
+  color?: string;
+}
+
 export interface SheetTab {
   id: string;
   name: string;
@@ -49,6 +95,10 @@ export interface SheetTab {
   cols: number;
   colWidths: Record<number, number>;
   cells: Record<string, CellData>;
+  freezeRows?: number;
+  freezeCols?: number;
+  merges?: string[];
+  conditionalRules?: ConditionalRule[];
 }
 
 export interface CellContent {
@@ -77,6 +127,7 @@ export interface SlideElement {
   borderRadius?: number;
   src?: string;
   opacity?: number;
+  animation?: 'none' | 'fade-in' | 'slide-up' | 'zoom-in';
 }
 
 export interface SlidePage {
@@ -111,11 +162,31 @@ export interface PdfAnnotation {
   createdAt?: string;
 }
 
+export interface PdfAcroField {
+  name: string;
+  type: 'text' | 'checkbox' | 'dropdown' | 'other';
+  value: string | boolean;
+  options?: string[];
+}
+
+export interface PdfDigitalSeal {
+  signerName: string;
+  signerEmail: string;
+  signedAt: string;
+  sha256: string;
+  certificateFingerprint: string;
+  reason?: string;
+}
+
 export interface PdfContent {
   pageCount: number;
   annotations: PdfAnnotation[];
   deletedPages?: number[];
   rotations?: Record<number, number>;
+  pageOrder?: number[];
+  watermarkText?: string;
+  acroFormFields?: PdfAcroField[];
+  digitalSeal?: PdfDigitalSeal;
 }
 
 export type FormFieldType = 'text' | 'textarea' | 'email' | 'number' | 'date' | 'select' | 'checkbox' | 'signature';
@@ -162,7 +233,28 @@ export interface StudioDocument extends StudioDocumentMeta {
   content: StudioContent;
 }
 
-export type RoomType = 'collaboration' | 'public' | 'form-filling' | 'custom';
+export type RoomType = 'collaboration' | 'public' | 'form-filling' | 'custom' | 'vdr';
+
+export interface AuditLogEntry {
+  id: string;
+  actor: string;
+  actorEmail: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface WorkspaceBranding {
+  brandName: string;
+  tagline: string;
+  primaryColor: string;
+  accentColor: string;
+  logoUrl: string;
+  defaultWatermark: string;
+  enterpriseFeaturesEnabled: boolean;
+}
 
 export interface RoomMember {
   id: string;
@@ -180,6 +272,7 @@ export interface DocSpaceRoom {
   shareToken: string;
   members: RoomMember[];
   createdAt: string;
+  currentUserRole?: RoomMember['role'] | 'apikey';
 }
 
 export interface StudioPlugin {

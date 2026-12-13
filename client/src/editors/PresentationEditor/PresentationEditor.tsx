@@ -4,6 +4,7 @@ import {
   AlignLeft,
   AlignRight,
   Bold,
+  Camera,
   Circle,
   Copy,
   Download,
@@ -13,20 +14,25 @@ import {
   Minus,
   Play,
   Plus,
+  Redo2,
   Square,
   Trash2,
   Triangle,
   Type,
+  Undo2,
   X,
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
 import type { SlideContent, SlideElement, SlidePage } from '../../types';
+import type { OmniDocsYjsProvider, RemoteCursorState } from '../../collab/yjsProvider';
 
 interface Props {
   content: SlideContent;
   onChange: (next: SlideContent) => void;
   onExport: (format: string) => void;
+  yjsProvider?: OmniDocsYjsProvider | null;
+  readOnly?: boolean;
 }
 
 const THEMES: Record<SlideContent['theme'], { label: string; bg: string; fg: string; accent: string }> = {
@@ -36,21 +42,176 @@ const THEMES: Record<SlideContent['theme'], { label: string; bg: string; fg: str
   midnight: { label: 'Deep Indigo', bg: '#1e1b4b', fg: '#eef2ff', accent: '#818cf8' },
 };
 
-export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExport }) => {
+export const PresentationEditor: React.FC<Props> = ({
+  content,
+  onChange,
+  onExport,
+  yjsProvider,
+  readOnly = false,
+}) => {
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [selectedElId, setSelectedElId] = useState<string | null>(null);
   const [presenting, setPresenting] = useState(false);
+  const [remoteCursors, setRemoteCursors] = useState<RemoteCursorState[]>([]);
+  const [undoStack, setUndoStack] = useState<SlideContent[]>([]);
+  const [redoStack, setRedoStack] = useState<SlideContent[]>([]);
+  const [snapGuide, setSnapGuide] = useState<{ x?: number; y?: number }>({});
   const canvasRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef(content);
+  contentRef.current = content;
 
   const safeIdx = Math.min(activeSlideIdx, Math.max(0, content.slides.length - 1));
   const activeSlide = content.slides[safeIdx];
   const selectedEl = activeSlide?.elements.find((e) => e.id === selectedElId) || null;
 
-  const updateSlide = (updater: (slide: SlidePage) => SlidePage) => {
-    onChange({
-      ...content,
-      slides: content.slides.map((s, idx) => (idx === safeIdx ? updater(s) : s)),
+  // Real-time Yjs Y.Map sync for slides & elements + live cursor awareness
+  useEffect(() => {
+    if (!yjsProvider) return;
+    const ySlides = yjsProvider.doc.getMap<string>('slide-pages');
+    const yMeta = yjsProvider.doc.getMap<string>('slide-meta');
+
+    const applyRemote = () => {
+      const orderRaw = yMeta.get('order');
+      if (!orderRaw) return;
+      const order = JSON.parse(orderRaw) as string[];
+      const slides: SlidePage[] = [];
+      for (const id of order) {
+        const raw = ySlides.get(id);
+        if (raw) {
+          try {
+            slides.push(JSON.parse(raw) as SlidePage);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (slides.length > 0) {
+        const theme = (yMeta.get('theme') as SlideContent['theme']) || contentRef.current.theme;
+        onChange({ theme, slides });
+      }
+    };
+
+    const unsubSync = yjsProvider.onSync(() => {
+      if (!yMeta.get('order')) {
+        yjsProvider.doc.transact(() => {
+          const cur = contentRef.current;
+          yMeta.set('theme', cur.theme);
+          yMeta.set('order', JSON.stringify(cur.slides.map((s) => s.id)));
+          for (const s of cur.slides) {
+            ySlides.set(s.id, JSON.stringify(s));
+          }
+        }, 'seed');
+      } else {
+        applyRemote();
+      }
     });
+
+    const onMapEvent = (_ev: unknown, tr: { local: boolean }) => {
+      if (!tr.local) applyRemote();
+    };
+    ySlides.observe(onMapEvent);
+    yMeta.observe(onMapEvent);
+    const unsubAw = yjsProvider.onAwarenessChange(setRemoteCursors);
+
+    return () => {
+      unsubSync();
+      unsubAw();
+      ySlides.unobserve(onMapEvent);
+      yMeta.unobserve(onMapEvent);
+    };
+  }, [yjsProvider]);
+
+  useEffect(() => {
+    if (!yjsProvider) return;
+    yjsProvider.setLocalField('slideIndex', safeIdx);
+    yjsProvider.setLocalField('selectedElementId', selectedElId);
+  }, [yjsProvider, safeIdx, selectedElId]);
+
+  const emitSlideChange = (next: SlideContent, changedSlideId?: string, pushHistory = true) => {
+    if (readOnly) return;
+    if (pushHistory) {
+      setUndoStack((prev) => [...prev.slice(-29), contentRef.current]);
+      setRedoStack([]);
+    }
+    onChange(next);
+    if (!yjsProvider) return;
+    const ySlides = yjsProvider.doc.getMap<string>('slide-pages');
+    const yMeta = yjsProvider.doc.getMap<string>('slide-meta');
+    yjsProvider.doc.transact(() => {
+      yMeta.set('theme', next.theme);
+      yMeta.set('order', JSON.stringify(next.slides.map((s) => s.id)));
+      if (changedSlideId) {
+        const slide = next.slides.find((s) => s.id === changedSlideId);
+        if (slide) ySlides.set(slide.id, JSON.stringify(slide));
+      } else {
+        for (const s of next.slides) {
+          ySlides.set(s.id, JSON.stringify(s));
+        }
+      }
+    });
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0 || readOnly) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s.slice(-29), content]);
+    emitSlideChange(prev, undefined, false);
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0 || readOnly) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s.slice(-29), content]);
+    emitSlideChange(next, undefined, false);
+  };
+
+  const exportActiveSlidePng = () => {
+    if (!activeSlide) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = 1920;
+    canvas.height = 1080;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(2, 2);
+    ctx.fillStyle = activeSlide.background || '#ffffff';
+    ctx.fillRect(0, 0, 960, 540);
+    for (const el of activeSlide.elements) {
+      if (el.type === 'rect' || el.type === 'line') {
+        ctx.fillStyle = el.fill || '#2563eb';
+        ctx.fillRect(el.x, el.y, el.w, el.h);
+      } else if (el.type === 'ellipse') {
+        ctx.fillStyle = el.fill || '#2563eb';
+        ctx.beginPath();
+        ctx.ellipse(el.x + el.w / 2, el.y + el.h / 2, el.w / 2, el.h / 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (el.type === 'triangle') {
+        ctx.fillStyle = el.fill || '#2563eb';
+        ctx.beginPath();
+        ctx.moveTo(el.x + el.w / 2, el.y);
+        ctx.lineTo(el.x + el.w, el.y + el.h);
+        ctx.lineTo(el.x, el.y + el.h);
+        ctx.closePath();
+        ctx.fill();
+      } else if (el.type === 'text' && el.text) {
+        ctx.fillStyle = el.color || '#0f172a';
+        ctx.font = `${el.italic ? 'italic ' : ''}${el.bold ? 'bold ' : ''}${el.fontSize || 20}px Inter, sans-serif`;
+        const lines = el.text.split('\n');
+        lines.forEach((line, i) => {
+          ctx.fillText(line, el.x + 6, el.y + (el.fontSize || 20) + i * ((el.fontSize || 20) * 1.35));
+        });
+      }
+    }
+    const a = document.createElement('a');
+    a.href = canvas.toDataURL('image/png');
+    a.download = `${(activeSlide.title || `slide-${safeIdx + 1}`).replace(/[^a-zA-Z0-9_-]+/g, '_')}.png`;
+    a.click();
+  };
+
+  const updateSlide = (updater: (slide: SlidePage) => SlidePage) => {
+    const nextSlides = content.slides.map((s, idx) => (idx === safeIdx ? updater(s) : s));
+    emitSlideChange({ ...content, slides: nextSlides }, activeSlide?.id);
   };
 
   const updateElement = (elId: string, patch: Partial<SlideElement>) => {
@@ -133,7 +294,7 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
 
     const nextSlides = [...content.slides];
     nextSlides.splice(safeIdx + 1, 0, newSlide);
-    onChange({ ...content, slides: nextSlides });
+    emitSlideChange({ ...content, slides: nextSlides });
     setActiveSlideIdx(safeIdx + 1);
     setSelectedElId(null);
   };
@@ -148,14 +309,14 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
     };
     const nextSlides = [...content.slides];
     nextSlides.splice(safeIdx + 1, 0, copy);
-    onChange({ ...content, slides: nextSlides });
+    emitSlideChange({ ...content, slides: nextSlides });
     setActiveSlideIdx(safeIdx + 1);
   };
 
   const deleteSlide = (idx: number) => {
     if (content.slides.length <= 1) return;
     const nextSlides = content.slides.filter((_, i) => i !== idx);
-    onChange({ ...content, slides: nextSlides });
+    emitSlideChange({ ...content, slides: nextSlides });
     setActiveSlideIdx(Math.max(0, Math.min(safeIdx, nextSlides.length - 1)));
     setSelectedElId(null);
   };
@@ -176,10 +337,33 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
       const dx = Math.round((ev.clientX - startX) * scaleX);
       const dy = Math.round((ev.clientY - startY) * scaleY);
       if (mode === 'move') {
-        updateElement(el.id, {
-          x: Math.max(0, Math.min(960 - orig.w, orig.x + dx)),
-          y: Math.max(0, Math.min(540 - orig.h, orig.y + dy)),
-        });
+        let nextX = Math.max(0, Math.min(960 - orig.w, orig.x + dx));
+        let nextY = Math.max(0, Math.min(540 - orig.h, orig.y + dy));
+        const guides: { x?: number; y?: number } = {};
+        const SNAP = 10;
+        // Center X/Y alignment snap guides
+        if (Math.abs(nextX + orig.w / 2 - 480) <= SNAP) {
+          nextX = Math.round(480 - orig.w / 2);
+          guides.x = 480;
+        }
+        if (Math.abs(nextY + orig.h / 2 - 270) <= SNAP) {
+          nextY = Math.round(270 - orig.h / 2);
+          guides.y = 270;
+        }
+        // Snap to sibling edges
+        for (const other of activeSlide.elements) {
+          if (other.id === el.id) continue;
+          if (Math.abs(nextX - other.x) <= SNAP) {
+            nextX = other.x;
+            guides.x = other.x;
+          }
+          if (Math.abs(nextY - other.y) <= SNAP) {
+            nextY = other.y;
+            guides.y = other.y;
+          }
+        }
+        setSnapGuide(guides);
+        updateElement(el.id, { x: nextX, y: nextY });
       } else {
         updateElement(el.id, {
           w: Math.max(32, orig.w + dx),
@@ -189,6 +373,7 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
     };
 
     const onUp = () => {
+      setSnapGuide({});
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
@@ -220,6 +405,23 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
       {/* Top Presentation Toolbar */}
       <div className="bg-white border-b border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            onClick={handleUndo}
+            disabled={undoStack.length === 0 || readOnly}
+            className="p-1.5 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-35"
+            title="Undo (Slide History)"
+          >
+            <Undo2 className="w-4 h-4" />
+          </button>
+          <button
+            onClick={handleRedo}
+            disabled={redoStack.length === 0 || readOnly}
+            className="p-1.5 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-35"
+            title="Redo (Slide History)"
+          >
+            <Redo2 className="w-4 h-4" />
+          </button>
+          <div className="h-5 w-px bg-slate-200 mx-1" />
           <PBtn onClick={() => addSlide('title')} label="+ Title Slide" />
           <PBtn onClick={() => addSlide('two-col')} label="+ 2-Col Slide" />
           <PBtn onClick={() => addSlide('blank')} label="+ Blank" />
@@ -240,6 +442,13 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
             <Play className="w-3.5 h-3.5" /> Present
           </button>
           <div className="h-5 w-px bg-slate-200 mx-1" />
+          <button
+            onClick={exportActiveSlidePng}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded font-medium bg-slate-100 hover:bg-slate-800 hover:text-white text-slate-700 transition"
+            title="Export active slide as high-res PNG image"
+          >
+            <Camera className="w-3.5 h-3.5" /> PNG
+          </button>
           {(['pptx', 'pdf', 'json'] as const).map((fmt) => (
             <button
               key={fmt}
@@ -323,6 +532,13 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
           >
             <div
               ref={canvasRef}
+              onMouseMove={(e) => {
+                if (!yjsProvider || !canvasRef.current) return;
+                const rect = canvasRef.current.getBoundingClientRect();
+                const x = Math.round(((e.clientX - rect.left) / rect.width) * 960);
+                const y = Math.round(((e.clientY - rect.top) / rect.height) * 540);
+                yjsProvider.setLocalField('slideCursor', { x, y });
+              }}
               className="relative w-full max-w-[960px] aspect-video shadow-xl rounded-md overflow-hidden border border-slate-300"
               style={{ background: activeSlide.background }}
             >
@@ -331,11 +547,50 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
                   key={el.id}
                   el={el}
                   selected={el.id === selectedElId}
-                  onMouseDown={(e) => startDrag(e, el, 'move')}
-                  onResizeDown={(e) => startDrag(e, el, 'resize')}
-                  onTextChange={(txt) => updateElement(el.id, { text: txt })}
+                  onMouseDown={(e) => !readOnly && startDrag(e, el, 'move')}
+                  onResizeDown={(e) => !readOnly && startDrag(e, el, 'resize')}
+                  onTextChange={(txt) => !readOnly && updateElement(el.id, { text: txt })}
                 />
               ))}
+
+              {/* Alignment Snap Guides */}
+              {snapGuide.x !== undefined && (
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 w-px bg-cyan-500 z-20"
+                  style={{ left: `${(snapGuide.x / 960) * 100}%` }}
+                />
+              )}
+              {snapGuide.y !== undefined && (
+                <div
+                  className="pointer-events-none absolute left-0 right-0 h-px bg-cyan-500 z-20"
+                  style={{ top: `${(snapGuide.y / 540) * 100}%` }}
+                />
+              )}
+
+              {/* Live multi-user remote cursors on slide canvas */}
+              {remoteCursors
+                .filter((rc) => rc.slideIndex === safeIdx && rc.slideCursor && rc.user)
+                .map((rc) => (
+                  <div
+                    key={rc.clientId}
+                    className="pointer-events-none absolute z-30 transition-all duration-75"
+                    style={{
+                      left: `${(rc.slideCursor!.x / 960) * 100}%`,
+                      top: `${(rc.slideCursor!.y / 540) * 100}%`,
+                    }}
+                  >
+                    <div
+                      className="w-2.5 h-2.5 rounded-full border-2 border-white shadow"
+                      style={{ backgroundColor: rc.user!.color }}
+                    />
+                    <span
+                      className="ml-2 -mt-1 inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold text-white whitespace-nowrap shadow"
+                      style={{ backgroundColor: rc.user!.color }}
+                    >
+                      {rc.user!.name}
+                    </span>
+                  </div>
+                ))}
             </div>
           </div>
 
@@ -430,6 +685,23 @@ export const PresentationEditor: React.FC<Props> = ({ content, onChange, onExpor
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
+              <label className="block">
+                <span className="text-slate-600">Entrance Animation</span>
+                <select
+                  value={selectedEl.animation || 'none'}
+                  onChange={(e) =>
+                    updateElement(selectedEl.id, {
+                      animation: e.target.value as SlideElement['animation'],
+                    })
+                  }
+                  className="mt-1 w-full border border-slate-200 rounded px-2 py-1 bg-white"
+                >
+                  <option value="none">None</option>
+                  <option value="fade-in">Fade In</option>
+                  <option value="slide-up">Slide Up</option>
+                  <option value="zoom-in">Zoom In</option>
+                </select>
+              </label>
 
               {selectedEl.type === 'text' && (
                 <>

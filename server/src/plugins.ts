@@ -1,11 +1,10 @@
-import fs from 'node:fs/promises';
+import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { v4 as uuid } from 'uuid';
+import { DATA_DIR, getDb } from './db.js';
 import type { DocumentType, StudioPlugin } from './types.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PLUGINS_FILE = path.resolve(__dirname, '../../data/plugins.json');
+const LEGACY_PLUGINS_FILE = path.join(DATA_DIR, 'plugins.json');
 
 const BUILTIN_PLUGINS: StudioPlugin[] = [
   {
@@ -82,35 +81,73 @@ const BUILTIN_PLUGINS: StudioPlugin[] = [
   },
 ];
 
-async function readPlugins(): Promise<StudioPlugin[]> {
-  await fs.mkdir(path.dirname(PLUGINS_FILE), { recursive: true });
-  try {
-    const raw = await fs.readFile(PLUGINS_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-  } catch {
-    // seed defaults
+function seedPluginsIfNeeded(): void {
+  const db = getDb();
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM plugins').get() as { cnt: number };
+  if (countRow.cnt > 0) return;
+
+  let source = BUILTIN_PLUGINS;
+  if (fs.existsSync(LEGACY_PLUGINS_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(LEGACY_PLUGINS_FILE, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0) source = parsed as StudioPlugin[];
+    } catch {
+      // fallback
+    }
   }
-  await fs.writeFile(PLUGINS_FILE, JSON.stringify(BUILTIN_PLUGINS, null, 2), 'utf8');
-  return BUILTIN_PLUGINS;
+
+  const stmt = db.prepare(
+    `INSERT OR IGNORE INTO plugins
+      (id, name, version, description, author, category, supported_types_json, enabled, built_in, action_label, webhook_url)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const p of source) {
+    stmt.run(
+      p.id,
+      p.name,
+      p.version,
+      p.description,
+      p.author,
+      p.category,
+      JSON.stringify(p.supportedTypes || []),
+      p.enabled ? 1 : 0,
+      p.builtIn ? 1 : 0,
+      p.actionLabel,
+      p.webhookUrl ?? null
+    );
+  }
 }
 
-async function writePlugins(plugins: StudioPlugin[]): Promise<void> {
-  await fs.mkdir(path.dirname(PLUGINS_FILE), { recursive: true });
-  await fs.writeFile(PLUGINS_FILE, JSON.stringify(plugins, null, 2), 'utf8');
+function mapPlugin(row: Record<string, unknown>): StudioPlugin {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    version: String(row.version),
+    description: String(row.description),
+    author: String(row.author),
+    category: row.category as StudioPlugin['category'],
+    supportedTypes: JSON.parse(String(row.supported_types_json || '[]')) as DocumentType[],
+    enabled: Boolean(row.enabled),
+    builtIn: Boolean(row.built_in),
+    actionLabel: String(row.action_label),
+    webhookUrl: row.webhook_url ? String(row.webhook_url) : undefined,
+  };
 }
 
 export async function listPlugins(): Promise<StudioPlugin[]> {
-  return readPlugins();
+  seedPluginsIfNeeded();
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM plugins ORDER BY built_in DESC, rowid ASC').all() as Array<Record<string, unknown>>;
+  return rows.map(mapPlugin);
 }
 
 export async function togglePlugin(id: string, enabled: boolean): Promise<StudioPlugin | null> {
-  const plugins = await readPlugins();
-  const target = plugins.find((p) => p.id === id);
-  if (!target) return null;
-  target.enabled = enabled;
-  await writePlugins(plugins);
-  return target;
+  seedPluginsIfNeeded();
+  const db = getDb();
+  const res = db.prepare('UPDATE plugins SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
+  if (Number(res.changes) === 0) return null;
+  const row = db.prepare('SELECT * FROM plugins WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? mapPlugin(row) : null;
 }
 
 export async function installCustomPlugin(input: {
@@ -123,7 +160,8 @@ export async function installCustomPlugin(input: {
   actionLabel?: string;
   webhookUrl?: string;
 }): Promise<StudioPlugin> {
-  const plugins = await readPlugins();
+  seedPluginsIfNeeded();
+  const db = getDb();
   const plugin: StudioPlugin = {
     id: `plugin-${uuid().slice(0, 8)}`,
     name: input.name.trim(),
@@ -137,15 +175,31 @@ export async function installCustomPlugin(input: {
     actionLabel: input.actionLabel || 'Run Plugin',
     webhookUrl: input.webhookUrl,
   };
-  plugins.push(plugin);
-  await writePlugins(plugins);
+  db.prepare(
+    `INSERT INTO plugins
+      (id, name, version, description, author, category, supported_types_json, enabled, built_in, action_label, webhook_url)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    plugin.id,
+    plugin.name,
+    plugin.version,
+    plugin.description,
+    plugin.author,
+    plugin.category,
+    JSON.stringify(plugin.supportedTypes),
+    1,
+    0,
+    plugin.actionLabel,
+    plugin.webhookUrl ?? null
+  );
   return plugin;
 }
 
 export async function uninstallPlugin(id: string): Promise<boolean> {
-  const plugins = await readPlugins();
-  const target = plugins.find((p) => p.id === id);
-  if (!target || target.builtIn) return false;
-  await writePlugins(plugins.filter((p) => p.id !== id));
-  return true;
+  seedPluginsIfNeeded();
+  const db = getDb();
+  const row = db.prepare('SELECT built_in FROM plugins WHERE id = ?').get(id) as { built_in?: number } | undefined;
+  if (!row || row.built_in) return false;
+  const res = db.prepare('DELETE FROM plugins WHERE id = ? AND built_in = 0').run(id);
+  return Number(res.changes) > 0;
 }

@@ -1,13 +1,70 @@
 {
   "name": "omnidocs-desktop",
-  "version": "1.0.0",
+  "version": "2.2.0",
   "private": true,
   "description": "Native Desktop Editors wrapper for OmniDocs Studio (Windows, macOS, Linux)",
   "main": "main.cjs",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "dist": "electron-builder",
+    "dist:win": "electron-builder --win nsis",
+    "dist:mac": "electron-builder --mac dmg",
+    "dist:linux": "electron-builder --linux AppImage"
   },
   "devDependencies": {
-    "electron": "^35.2.0"
+    "electron": "^35.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.omnidocs.studio.desktop",
+    "productName": "OmniDocs Studio",
+    "directories": {
+      "output": "../release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../server/dist",
+        "to": "server/dist"
+      },
+      {
+        "from": "../server/node_modules",
+        "to": "server/node_modules"
+      },
+      {
+        "from": "../client/dist",
+        "to": "client/dist"
+      }
+    ],
+    "fileAssociations": [
+      { "ext": "docx", "name": "Word Document", "role": "Editor" },
+      { "ext": "xlsx", "name": "Excel Spreadsheet", "role": "Editor" },
+      { "ext": "pptx", "name": "PowerPoint Presentation", "role": "Editor" },
+      { "ext": "pdf", "name": "PDF Document", "role": "Editor" },
+      { "ext": "oform", "name": "OmniDocs Fillable Form", "role": "Editor" }
+    ],
+    "win": {
+      "target": ["nsis"]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": ["dmg"]
+    },
+    "linux": {
+      "category": "Office",
+      "target": ["AppImage"]
+    },
+    "publish": {
+      "provider": "github",
+      "releaseType": "release"
+    }
   }
 }

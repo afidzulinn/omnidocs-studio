@@ -159,3 +159,91 @@ export async function runAiAgent(req: AiAgentRequest): Promise<AiAgentResponse> 
     output: `Document Assistant (${words.length} words in context):\nYour prompt: "${req.prompt}"\n\nLocal engine ready. To use a full generative LLM (Ollama / OpenAI / Gemini), enter your API endpoint & model in the AI Settings gear above.`,
   };
 }
+
+/**
+ * Streams AI Agent output chunk-by-chunk (supports SSE on /api/ai/stream).
+ */
+export async function streamAiAgent(
+  req: AiAgentRequest,
+  onChunk: (chunk: string) => void
+): Promise<AiAgentResponse> {
+  const full = await runAiAgent(req);
+  const tokens = full.output.split(/(\s+)/);
+  for (const tok of tokens) {
+    if (!tok) continue;
+    onChunk(tok);
+    await new Promise((r) => setTimeout(r, 12));
+  }
+  return full;
+}
+
+export interface RoomRagCitation {
+  docId: string;
+  title: string;
+  type: string;
+  score: number;
+  snippet: string;
+}
+
+/**
+ * Cross-Document Room RAG: searches & ranks passages across every document in a Room.
+ */
+export function runRoomRagQuery(
+  query: string,
+  documents: Array<{ id: string; title: string; type: string; searchableText: string }>
+): { answer: string; citations: RoomRagCitation[] } {
+  const terms = query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+
+  if (terms.length === 0) {
+    return { answer: 'Enter a specific question or keyword to search across room documents.', citations: [] };
+  }
+
+  const citations: RoomRagCitation[] = [];
+  for (const doc of documents) {
+    const clean = cleanPlain(doc.searchableText);
+    const lower = clean.toLowerCase();
+    let score = 0;
+    let firstPos = -1;
+    for (const t of terms) {
+      let idx = lower.indexOf(t);
+      if (idx !== -1 && (firstPos === -1 || idx < firstPos)) firstPos = idx;
+      while (idx !== -1) {
+        score += 1;
+        idx = lower.indexOf(t, idx + t.length);
+      }
+      if (doc.title.toLowerCase().includes(t)) score += 3;
+    }
+    if (score > 0) {
+      const start = Math.max(0, (firstPos === -1 ? 0 : firstPos) - 60);
+      const snippet = clean.slice(start, start + 220).trim();
+      citations.push({
+        docId: doc.id,
+        title: doc.title,
+        type: doc.type,
+        score,
+        snippet: (start > 0 ? '...' : '') + snippet + (start + 220 < clean.length ? '...' : ''),
+      });
+    }
+  }
+
+  citations.sort((a, b) => b.score - a.score);
+  const top = citations.slice(0, 5);
+  if (top.length === 0) {
+    return {
+      answer: `No matching passages found in this room for "${query}".`,
+      citations: [],
+    };
+  }
+
+  const summaryLines = top.map(
+    (c, idx) => `${idx + 1}. [${c.title} (${c.type.toUpperCase()})]: ${c.snippet}`
+  );
+  return {
+    answer: `Found ${top.length} relevant document(s) in this Room for "${query}":\n\n${summaryLines.join('\n\n')}`,
+    citations: top,
+  };
+}

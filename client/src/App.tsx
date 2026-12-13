@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
   Bot,
   CheckCircle2,
   ClipboardCheck,
-  Clock,
   Code2,
+  Crown,
   FileCheck2,
   FileSpreadsheet,
   FileText,
@@ -14,6 +14,8 @@ import {
   FolderOpen,
   History,
   Home,
+  Lock,
+  LogOut,
   MessageSquare,
   Pencil,
   Plug,
@@ -29,7 +31,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AuthUser,
   CellContent,
+  CollaboratorPresence,
   CommentItem,
   DocSpaceRoom,
   DocumentType,
@@ -41,32 +45,77 @@ import type {
   StudioDocumentMeta,
   StudioPlugin,
   WordContent,
+  WorkspaceBranding,
 } from './types';
 import {
+  clearAuthToken,
   createDocument,
   deleteDocument,
-  fetchDocument,
+  fetchBrandingApi,
+  fetchDocumentWithPermission,
   fetchDocuments,
+  fetchMeApi,
   fetchPlugins,
   fetchRooms,
+  getAuthToken,
   getExportUrl,
   patchDocument,
   saveDocument,
   uploadDocument,
 } from './api';
-import { DocumentEditor } from './editors/DocumentEditor/DocumentEditor';
-import { SpreadsheetEditor } from './editors/SpreadsheetEditor/SpreadsheetEditor';
-import { PresentationEditor } from './editors/PresentationEditor/PresentationEditor';
-import { PdfEditor } from './editors/PdfEditor/PdfEditor';
-import { FormEditor } from './editors/FormEditor/FormEditor';
-import { AiAgentDrawer, EditorPluginsDrawer } from './components/WorkspaceDrawers';
-import {
-  ConverterPanel,
-  DocBuilderPanel,
-  IntegrationApiPanel,
-  PluginsMarketplacePanel,
-  RoomsPanel,
-} from './components/SuiteModules';
+import { OmniDocsYjsProvider, pickUserColor } from './collab/yjsProvider';
+import { AuthGate } from './components/AuthGate';
+import { VersionHistoryDrawer } from './components/VersionHistoryDrawer';
+
+// Lazy-load heavy editors & hub panels for fast initial startup
+const DocumentEditor = lazy(() =>
+  import('./editors/DocumentEditor/DocumentEditor').then((m) => ({ default: m.DocumentEditor }))
+);
+const SpreadsheetEditor = lazy(() =>
+  import('./editors/SpreadsheetEditor/SpreadsheetEditor').then((m) => ({ default: m.SpreadsheetEditor }))
+);
+const PresentationEditor = lazy(() =>
+  import('./editors/PresentationEditor/PresentationEditor').then((m) => ({ default: m.PresentationEditor }))
+);
+const PdfEditor = lazy(() =>
+  import('./editors/PdfEditor/PdfEditor').then((m) => ({ default: m.PdfEditor }))
+);
+const FormEditor = lazy(() =>
+  import('./editors/FormEditor/FormEditor').then((m) => ({ default: m.FormEditor }))
+);
+const AiAgentDrawer = lazy(() =>
+  import('./components/WorkspaceDrawers').then((m) => ({ default: m.AiAgentDrawer }))
+);
+const EditorPluginsDrawer = lazy(() =>
+  import('./components/WorkspaceDrawers').then((m) => ({ default: m.EditorPluginsDrawer }))
+);
+const EnterpriseHubPanel = lazy(() =>
+  import('./components/EnterpriseModules').then((m) => ({ default: m.EnterpriseHubPanel }))
+);
+const GuestSharePortal = lazy(() =>
+  import('./components/EnterpriseModules').then((m) => ({ default: m.GuestSharePortal }))
+);
+const RoomsPanel = lazy(() =>
+  import('./components/SuiteModules').then((m) => ({ default: m.RoomsPanel }))
+);
+const DocBuilderPanel = lazy(() =>
+  import('./components/SuiteModules').then((m) => ({ default: m.DocBuilderPanel }))
+);
+const ConverterPanel = lazy(() =>
+  import('./components/SuiteModules').then((m) => ({ default: m.ConverterPanel }))
+);
+const PluginsMarketplacePanel = lazy(() =>
+  import('./components/SuiteModules').then((m) => ({ default: m.PluginsMarketplacePanel }))
+);
+const IntegrationApiPanel = lazy(() =>
+  import('./components/SuiteModules').then((m) => ({ default: m.IntegrationApiPanel }))
+);
+
+const LazyFallback = () => (
+  <div className="flex-1 h-full flex items-center justify-center text-xs text-slate-400">
+    Loading module...
+  </div>
+);
 
 const TYPE_META: Record<
   DocumentType,
@@ -114,18 +163,35 @@ const TYPE_META: Record<
   },
 };
 
-type HomeSection = 'files' | 'rooms' | 'builder' | 'converter' | 'plugins' | 'integration';
+type HomeSection = 'files' | 'rooms' | 'builder' | 'converter' | 'plugins' | 'integration' | 'enterprise';
 
 export function App() {
   const urlParams = new URLSearchParams(window.location.search);
   const isEmbedMode = urlParams.get('embed') === '1';
+  const isViewOnlyParam = urlParams.get('mode') === 'view';
   const initialDocId = urlParams.get('docId');
+  const publicShareToken = urlParams.get('room');
+  const guestFormId = urlParams.get('guest') === '1' ? urlParams.get('form') : null;
+
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [branding, setBranding] = useState<WorkspaceBranding>({
+    brandName: 'OmniDocs Studio',
+    tagline: 'Enterprise Self-Hosted Office Suite',
+    primaryColor: '#1e2430',
+    accentColor: '#2563eb',
+    logoUrl: '',
+    defaultWatermark: '',
+    enterpriseFeaturesEnabled: true,
+  });
 
   const [docs, setDocs] = useState<StudioDocumentMeta[]>([]);
   const [rooms, setRooms] = useState<DocSpaceRoom[]>([]);
   const [plugins, setPlugins] = useState<StudioPlugin[]>([]);
   const [homeSection, setHomeSection] = useState<HomeSection>('files');
   const [openTabs, setOpenTabs] = useState<StudioDocument[]>([]);
+  const [tabPermissions, setTabPermissions] = useState<Record<string, { canWrite: boolean; role: string }>>({});
+  const [tabRevision, setTabRevision] = useState<Record<string, number>>({});
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<'all' | 'fav' | DocumentType>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -133,7 +199,8 @@ export function App() {
   const [rightDrawer, setRightDrawer] = useState<'none' | 'comments' | 'history' | 'ai' | 'plugins'>('none');
   const [newComment, setNewComment] = useState('');
   const [wordZoom, setWordZoom] = useState(100);
-  const [presenceCount, setPresenceCount] = useState(1);
+  const [collaborators, setCollaborators] = useState<CollaboratorPresence[]>([]);
+  const [yjsProvider, setYjsProvider] = useState<OmniDocsYjsProvider | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
 
@@ -141,6 +208,39 @@ export function App() {
   const saveTimerRef = useRef<number | null>(null);
 
   const activeDoc = openTabs.find((t) => t.id === activeTabId) || null;
+  const activePerm = activeTabId ? tabPermissions[activeTabId] : undefined;
+  const activeCanWrite = !isViewOnlyParam && (activePerm?.canWrite ?? true);
+
+  // Load White-Label Branding & Restore existing JWT session on startup
+  useEffect(() => {
+    fetchBrandingApi().then(setBranding).catch(() => undefined);
+    const token = getAuthToken();
+    if (!token) {
+      setAuthChecked(true);
+      return;
+    }
+    fetchMeApi()
+      .then((me) => {
+        if (me.user) {
+          setAuthUser(me.user);
+        } else {
+          clearAuthToken();
+        }
+      })
+      .catch(() => {
+        clearAuthToken();
+      })
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  const handleLogout = () => {
+    clearAuthToken();
+    setAuthUser(null);
+    setOpenTabs([]);
+    setActiveTabId(null);
+    setDocs([]);
+    setRooms([]);
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -179,8 +279,9 @@ export function App() {
         return;
       }
       try {
-        const full = await fetchDocument(id);
+        const { document: full, canWrite, role } = await fetchDocumentWithPermission(id);
         setOpenTabs((prev) => (prev.some((t) => t.id === full.id) ? prev : [...prev, full]));
+        setTabPermissions((prev) => ({ ...prev, [full.id]: { canWrite, role } }));
         setActiveTabId(full.id);
         setSaveState('saved');
         if (isEmbedMode && window.parent !== window) {
@@ -194,37 +295,61 @@ export function App() {
   );
 
   useEffect(() => {
+    if (!authUser) return;
     refreshList();
     refreshRooms();
     refreshPlugins();
-  }, [refreshList, refreshRooms, refreshPlugins]);
+  }, [authUser, refreshList, refreshRooms, refreshPlugins]);
 
   useEffect(() => {
-    if (initialDocId) {
+    if (authUser && initialDocId) {
       openDocument(initialDocId);
     }
-  }, [initialDocId]);
+  }, [authUser, initialDocId]);
 
-  // WebSocket live session sync
+  const activeRev = activeTabId ? tabRevision[activeTabId] || 0 : 0;
+
+  // Real-time Yjs CRDT + live multi-user presence/cursors over WebSocket
   useEffect(() => {
-    if (!activeTabId) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'subscribe', docId: activeTabId, userName: 'Workspace Author' }));
-    };
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.docId === activeTabId && msg.type === 'presence') {
-          setPresenceCount(msg.activeCount || 1);
+    if (!activeTabId || !authUser) {
+      setYjsProvider(null);
+      setCollaborators([]);
+      return;
+    }
+    const token = getAuthToken();
+    if (!token) return;
+
+    const provider = new OmniDocsYjsProvider({
+      docId: activeTabId,
+      token,
+      userName: authUser.name,
+      userColor: pickUserColor(authUser.email),
+    });
+    setYjsProvider(provider);
+
+    const unsubPresence = provider.onPresence((users) => {
+      setCollaborators(users);
+    });
+    const unsubEvents = provider.onRemoteEvent(async (ev) => {
+      if (ev.type === 'version-restored') {
+        try {
+          const { document: fresh } = await fetchDocumentWithPermission(activeTabId);
+          setOpenTabs((prev) => prev.map((t) => (t.id === fresh.id ? fresh : t)));
+          setTabRevision((prev) => ({ ...prev, [fresh.id]: (prev[fresh.id] || 0) + 1 }));
+          showToast('Document was restored to an earlier version by a collaborator');
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
+    });
+
+    return () => {
+      unsubPresence();
+      unsubEvents();
+      provider.destroy();
+      setYjsProvider(null);
     };
-    return () => ws.close();
-  }, [activeTabId]);
+  }, [activeTabId, authUser, activeRev]);
 
   const handleCreate = async (type: DocumentType, roomId?: string) => {
     const defaultTitles: Record<DocumentType, string> = {
@@ -295,7 +420,7 @@ export function App() {
   );
 
   const handleContentChange = (nextContent: StudioContent) => {
-    if (!activeDoc) return;
+    if (!activeDoc || !activeCanWrite) return;
     const updatedDoc: StudioDocument = { ...activeDoc, content: nextContent };
     setOpenTabs((prev) => prev.map((t) => (t.id === activeDoc.id ? updatedDoc : t)));
     setSaveState('dirty');
@@ -307,7 +432,7 @@ export function App() {
   };
 
   const handleManualSave = () => {
-    if (!activeDoc) return;
+    if (!activeDoc || !activeCanWrite) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     persistActiveDoc(activeDoc, `Manual save (${new Date().toLocaleTimeString()})`);
   };
@@ -371,7 +496,7 @@ export function App() {
     if (!activeDoc || !newComment.trim()) return;
     const item: CommentItem = {
       id: `c-${Date.now()}`,
-      author: 'Workspace Author',
+      author: authUser?.name || 'Workspace Author',
       text: newComment.trim(),
       createdAt: new Date().toISOString(),
     };
@@ -445,11 +570,35 @@ export function App() {
     return true;
   });
 
+  // Isolated Guest Portal (?room=<shareToken> or ?form=<docId>&guest=1)
+  if (publicShareToken || guestFormId) {
+    return (
+      <Suspense fallback={<LazyFallback />}>
+        <GuestSharePortal shareToken={publicShareToken} guestFormId={guestFormId} />
+      </Suspense>
+    );
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[#f4f5f7] text-slate-500 text-sm">
+        Verifying session...
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return <AuthGate onAuthenticated={(user) => setAuthUser(user)} />;
+  }
+
   return (
     <div className="h-screen flex flex-col bg-[#f4f5f7] text-slate-900 overflow-hidden">
       {/* Unified Multi-Tab Top Chrome (hidden in ?embed=1 mode) */}
       {!isEmbedMode && (
-        <header className="no-print h-11 bg-[#1e2430] text-slate-100 flex items-center justify-between px-2 shrink-0 select-none">
+        <header
+          style={{ backgroundColor: branding.primaryColor || '#1e2430' }}
+          className="no-print h-11 text-slate-100 flex items-center justify-between px-2 shrink-0 select-none"
+        >
           <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto">
             <button
               onClick={() => setActiveTabId(null)}
@@ -457,7 +606,7 @@ export function App() {
                 activeTabId === null ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-300 hover:bg-white/10'
               }`}
             >
-              <Home className="w-3.5 h-3.5" /> OmniDocs Studio
+              <Home className="w-3.5 h-3.5" /> {branding.brandName}
             </button>
 
             {openTabs.map((tab) => {
@@ -504,18 +653,40 @@ export function App() {
                 >
                   <Pencil className="w-3 h-3" /> {activeDoc.title}
                 </button>
-                <span className="inline-flex items-center gap-1 text-[11px] text-slate-300 bg-white/10 px-2 py-1 rounded">
-                  <Users className="w-3 h-3 text-emerald-400" /> {presenceCount}
+                <span
+                  className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 bg-white/10 px-2 py-1 rounded"
+                  title={collaborators.map((c) => `${c.name}${c.canWrite ? '' : ' (read-only)'}`).join(', ')}
+                >
+                  <Users className="w-3 h-3 text-emerald-400" />
+                  <span>{Math.max(1, collaborators.length)}</span>
+                  <span className="hidden lg:inline-flex items-center -space-x-1 ml-0.5">
+                    {collaborators.slice(0, 4).map((c, idx) => (
+                      <span
+                        key={`${c.name}-${idx}`}
+                        style={{ backgroundColor: c.color }}
+                        className="w-4 h-4 rounded-full text-[9px] font-bold text-white inline-flex items-center justify-center border border-[#1e2430]"
+                      >
+                        {c.name.slice(0, 1).toUpperCase()}
+                      </span>
+                    ))}
+                  </span>
                 </span>
+                {!activeCanWrite && (
+                  <span className="inline-flex items-center gap-1 text-[11px] bg-amber-500/20 text-amber-200 px-2 py-1 rounded font-medium">
+                    <Lock className="w-3 h-3" /> Read-Only ({activePerm?.role || 'viewer'})
+                  </span>
+                )}
                 <span className="text-[11px] text-slate-400 hidden sm:inline">
                   {saveState === 'saving' ? 'Saving...' : saveState === 'dirty' ? 'Unsaved' : 'Saved'}
                 </span>
-                <button
-                  onClick={handleManualSave}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
-                >
-                  <Save className="w-3.5 h-3.5" /> Save
-                </button>
+                {activeCanWrite && (
+                  <button
+                    onClick={handleManualSave}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
+                  >
+                    <Save className="w-3.5 h-3.5" /> Save
+                  </button>
+                )}
                 <button
                   onClick={() => setRightDrawer((d) => (d === 'ai' ? 'none' : 'ai'))}
                   className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition ${
@@ -556,6 +727,26 @@ export function App() {
                 <FileUp className="w-3.5 h-3.5" /> {uploading ? 'Importing...' : 'Open / Import File'}
               </button>
             )}
+            <div className="h-4 w-px bg-white/15 mx-0.5" />
+            <div className="inline-flex items-center gap-1.5 pl-1">
+              <span
+                style={{ backgroundColor: pickUserColor(authUser.email) }}
+                className="w-6 h-6 rounded-full text-[11px] font-bold text-white inline-flex items-center justify-center"
+                title={`${authUser.name} (${authUser.email})`}
+              >
+                {authUser.name.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="hidden md:inline text-[11px] text-slate-200 max-w-[110px] truncate">
+                {authUser.name}
+              </span>
+              <button
+                onClick={handleLogout}
+                className="p-1.5 rounded text-slate-300 hover:text-white hover:bg-white/10"
+                title="Sign out / Switch user"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </header>
       )}
@@ -578,6 +769,7 @@ export function App() {
                     ['converter', 'File Converter', <ArrowRightLeft className="w-4 h-4" />],
                     ['plugins', 'Plugins Store', <Plug className="w-4 h-4" />],
                     ['integration', 'Integration API & Desktop', <Code2 className="w-4 h-4" />],
+                    ['enterprise', 'Enterprise Premium', <Crown className="w-4 h-4 text-amber-500" />],
                   ] as Array<[HomeSection, string, React.ReactNode]>
                 ).map(([sec, label, icon]) => (
                   <button
@@ -765,164 +957,199 @@ export function App() {
                   </div>
                 )}
 
-                {homeSection === 'rooms' && (
-                  <RoomsPanel
-                    rooms={rooms}
-                    docs={docs}
-                    onRefreshRooms={refreshRooms}
-                    onOpenDoc={openDocument}
-                    onCreateInRoom={(roomId, type) => handleCreate(type, roomId)}
-                    onToast={showToast}
-                  />
-                )}
+                <Suspense fallback={<LazyFallback />}>
+                  {homeSection === 'rooms' && (
+                    <RoomsPanel
+                      rooms={rooms}
+                      docs={docs}
+                      onRefreshRooms={refreshRooms}
+                      onOpenDoc={openDocument}
+                      onCreateInRoom={(roomId, type) => handleCreate(type, roomId)}
+                      onToast={showToast}
+                    />
+                  )}
 
-                {homeSection === 'builder' && (
-                  <DocBuilderPanel
-                    onGenerated={(doc) => {
-                      setOpenTabs((prev) => [...prev, doc]);
-                      setActiveTabId(doc.id);
-                      refreshList();
-                    }}
-                    onToast={showToast}
-                  />
-                )}
+                  {homeSection === 'builder' && (
+                    <DocBuilderPanel
+                      onGenerated={(doc) => {
+                        setOpenTabs((prev) => [...prev, doc]);
+                        setActiveTabId(doc.id);
+                        refreshList();
+                      }}
+                      onToast={showToast}
+                    />
+                  )}
 
-                {homeSection === 'converter' && <ConverterPanel onToast={showToast} />}
+                  {homeSection === 'converter' && <ConverterPanel onToast={showToast} />}
 
-                {homeSection === 'plugins' && (
-                  <PluginsMarketplacePanel plugins={plugins} onRefresh={refreshPlugins} onToast={showToast} />
-                )}
+                  {homeSection === 'plugins' && (
+                    <PluginsMarketplacePanel plugins={plugins} onRefresh={refreshPlugins} onToast={showToast} />
+                  )}
 
-                {homeSection === 'integration' && <IntegrationApiPanel docs={docs} onToast={showToast} />}
+                  {homeSection === 'integration' && <IntegrationApiPanel docs={docs} onToast={showToast} />}
+
+                  {homeSection === 'enterprise' && (
+                    <EnterpriseHubPanel
+                      docs={docs}
+                      branding={branding}
+                      onBrandingUpdated={setBranding}
+                      onDocCreated={(doc) => {
+                        setOpenTabs((prev) => [...prev, doc]);
+                        setActiveTabId(doc.id);
+                        refreshList();
+                      }}
+                      onToast={showToast}
+                    />
+                  )}
+                </Suspense>
               </div>
             </main>
           </div>
         ) : (
           <>
             <div className="flex-1 min-w-0 h-full overflow-hidden">
-              {activeDoc.type === 'word' && (
-                <DocumentEditor
-                  key={activeDoc.id}
-                  content={activeDoc.content as WordContent}
-                  onChange={handleContentChange}
-                  onExport={handleExport}
-                  zoom={wordZoom}
-                  onZoomChange={setWordZoom}
-                />
-              )}
-              {activeDoc.type === 'cell' && (
-                <SpreadsheetEditor
-                  key={activeDoc.id}
-                  content={activeDoc.content as CellContent}
-                  onChange={handleContentChange}
-                  onExport={handleExport}
-                />
-              )}
-              {activeDoc.type === 'slide' && (
-                <PresentationEditor
-                  key={activeDoc.id}
-                  content={activeDoc.content as SlideContent}
-                  onChange={handleContentChange}
-                  onExport={handleExport}
-                />
-              )}
-              {activeDoc.type === 'pdf' && (
-                <PdfEditor
-                  key={activeDoc.id}
-                  docId={activeDoc.id}
-                  content={activeDoc.content as PdfContent}
-                  onChange={handleContentChange}
-                  onExport={handleExport}
-                />
-              )}
-              {activeDoc.type === 'form' && (
-                <FormEditor
-                  key={activeDoc.id}
-                  docId={activeDoc.id}
-                  title={activeDoc.title}
-                  content={activeDoc.content as FormContent}
-                  onChange={handleContentChange}
-                  onExport={handleExport}
-                />
-              )}
+              <Suspense fallback={<LazyFallback />}>
+                {activeDoc.type === 'word' && (
+                  <DocumentEditor
+                    key={`${activeDoc.id}-${activeRev}`}
+                    docId={activeDoc.id}
+                    content={activeDoc.content as WordContent}
+                    onChange={handleContentChange}
+                    onExport={handleExport}
+                    zoom={wordZoom}
+                    onZoomChange={setWordZoom}
+                    yjsProvider={yjsProvider}
+                    readOnly={!activeCanWrite}
+                  />
+                )}
+                {activeDoc.type === 'cell' && (
+                  <SpreadsheetEditor
+                    key={`${activeDoc.id}-${activeRev}`}
+                    content={activeDoc.content as CellContent}
+                    onChange={handleContentChange}
+                    onExport={handleExport}
+                    yjsProvider={yjsProvider}
+                    readOnly={!activeCanWrite}
+                  />
+                )}
+                {activeDoc.type === 'slide' && (
+                  <PresentationEditor
+                    key={`${activeDoc.id}-${activeRev}`}
+                    content={activeDoc.content as SlideContent}
+                    onChange={handleContentChange}
+                    onExport={handleExport}
+                    yjsProvider={yjsProvider}
+                    readOnly={!activeCanWrite}
+                  />
+                )}
+                {activeDoc.type === 'pdf' && (
+                  <PdfEditor
+                    key={activeDoc.id}
+                    docId={activeDoc.id}
+                    content={activeDoc.content as PdfContent}
+                    onChange={handleContentChange}
+                    onExport={handleExport}
+                    readOnly={!activeCanWrite}
+                    onCreatedDoc={(doc) => {
+                      setOpenTabs((prev) => [...prev, doc]);
+                      setActiveTabId(doc.id);
+                      refreshList();
+                    }}
+                  />
+                )}
+                {activeDoc.type === 'form' && (
+                  <FormEditor
+                    key={activeDoc.id}
+                    docId={activeDoc.id}
+                    title={activeDoc.title}
+                    content={activeDoc.content as FormContent}
+                    onChange={handleContentChange}
+                    onExport={handleExport}
+                    readOnly={!activeCanWrite}
+                  />
+                )}
+              </Suspense>
             </div>
 
             {rightDrawer === 'ai' && (
-              <AiAgentDrawer
-                doc={activeDoc}
-                onInsertHtml={handleInsertHtmlIntoWord}
-                onClose={() => setRightDrawer('none')}
-              />
+              <Suspense fallback={null}>
+                <AiAgentDrawer
+                  doc={activeDoc}
+                  onInsertHtml={handleInsertHtmlIntoWord}
+                  onOpenDoc={openDocument}
+                  onClose={() => setRightDrawer('none')}
+                />
+              </Suspense>
             )}
 
             {rightDrawer === 'plugins' && (
-              <EditorPluginsDrawer
+              <Suspense fallback={null}>
+                <EditorPluginsDrawer
+                  doc={activeDoc}
+                  plugins={plugins}
+                  onExecutePlugin={handleExecutePlugin}
+                  onInsertHtml={handleInsertHtmlIntoWord}
+                  onClose={() => setRightDrawer('none')}
+                />
+              </Suspense>
+            )}
+
+            {rightDrawer === 'history' && (
+              <VersionHistoryDrawer
                 doc={activeDoc}
-                plugins={plugins}
-                onExecutePlugin={handleExecutePlugin}
+                canWrite={activeCanWrite}
+                onRestored={(restored) => {
+                  setOpenTabs((prev) => prev.map((t) => (t.id === restored.id ? restored : t)));
+                  setTabRevision((prev) => ({ ...prev, [restored.id]: (prev[restored.id] || 0) + 1 }));
+                  refreshList();
+                }}
+                onToast={showToast}
                 onClose={() => setRightDrawer('none')}
               />
             )}
 
-            {(rightDrawer === 'comments' || rightDrawer === 'history') && (
+            {rightDrawer === 'comments' && (
               <aside className="no-print w-72 shrink-0 bg-white border-l border-slate-200 flex flex-col">
                 <div className="px-3 py-2.5 border-b border-slate-200 flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                    {rightDrawer === 'comments'
-                      ? `Comments (${activeDoc.comments.length})`
-                      : `Version History (${activeDoc.versions.length})`}
+                    Comments ({activeDoc.comments.length})
                   </span>
                   <button onClick={() => setRightDrawer('none')} className="text-slate-400 hover:text-slate-700">
                     <X className="w-4 h-4" />
                   </button>
                 </div>
 
-                {rightDrawer === 'comments' ? (
-                  <>
-                    <div className="p-3 border-b border-slate-100 flex gap-1.5">
-                      <input
-                        value={newComment}
-                        onChange={(e) => setNewComment(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleAddComment();
-                        }}
-                        placeholder="Add a review comment..."
-                        className="flex-1 text-xs border border-slate-200 rounded px-2 py-1.5"
-                      />
-                      <button onClick={handleAddComment} className="p-1.5 rounded bg-blue-600 text-white hover:bg-blue-700">
-                        <Send className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
-                      {activeDoc.comments.length === 0 ? (
-                        <p className="text-slate-400">No comments yet.</p>
-                      ) : (
-                        activeDoc.comments.map((c) => (
-                          <div key={c.id} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-                            <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
-                              <span className="font-semibold text-slate-700">{c.author}</span>
-                              <span>{new Date(c.createdAt).toLocaleTimeString()}</span>
-                            </div>
-                            <p className="text-slate-700">{c.text}</p>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </>
-                ) : (
-                  <div className="flex-1 overflow-y-auto p-3 space-y-2 text-xs">
-                    {activeDoc.versions.map((v) => (
-                      <div key={v.id} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
-                        <div className="font-semibold text-slate-800 flex items-center gap-1.5">
-                          <Clock className="w-3.5 h-3.5 text-blue-600" /> {v.label}
-                        </div>
-                        <div className="text-[11px] text-slate-500 mt-1">
-                          {new Date(v.savedAt).toLocaleString()} · {(v.sizeBytes / 1024).toFixed(1)} KB
-                        </div>
-                      </div>
-                    ))}
+                {activeCanWrite && (
+                  <div className="p-3 border-b border-slate-100 flex gap-1.5">
+                    <input
+                      value={newComment}
+                      onChange={(e) => setNewComment(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleAddComment();
+                      }}
+                      placeholder="Add a review comment..."
+                      className="flex-1 text-xs border border-slate-200 rounded px-2 py-1.5"
+                    />
+                    <button onClick={handleAddComment} className="p-1.5 rounded bg-blue-600 text-white hover:bg-blue-700">
+                      <Send className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
+                <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
+                  {activeDoc.comments.length === 0 ? (
+                    <p className="text-slate-400">No comments yet.</p>
+                  ) : (
+                    activeDoc.comments.map((c) => (
+                      <div key={c.id} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                          <span className="font-semibold text-slate-700">{c.author}</span>
+                          <span>{new Date(c.createdAt).toLocaleTimeString()}</span>
+                        </div>
+                        <p className="text-slate-700">{c.text}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
               </aside>
             )}
           </>

@@ -16,16 +16,20 @@ export const FORMAT_REGISTRY: FormatSpec[] = [
   { ext: 'htm', type: 'word', mime: 'text/html', canEdit: true, exportTargets: ['html', 'docx', 'pdf', 'md', 'txt'] },
   { ext: 'txt', type: 'word', mime: 'text/plain', canEdit: true, exportTargets: ['txt', 'docx', 'pdf', 'html', 'md'] },
   { ext: 'rtf', type: 'word', mime: 'application/rtf', canEdit: true, exportTargets: ['docx', 'pdf', 'html', 'md', 'txt'] },
+  { ext: 'doc', type: 'word', mime: 'application/msword', canEdit: true, exportTargets: ['docx', 'pdf', 'html', 'md', 'txt'] },
+  { ext: 'odt', type: 'word', mime: 'application/vnd.oasis.opendocument.text', canEdit: true, exportTargets: ['docx', 'pdf', 'html', 'md', 'txt'] },
 
   // Spreadsheet formats
   { ext: 'xlsx', type: 'cell', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', canEdit: true, exportTargets: ['xlsx', 'csv', 'json', 'pdf'] },
   { ext: 'csv', type: 'cell', mime: 'text/csv', canEdit: true, exportTargets: ['csv', 'xlsx', 'json', 'pdf'] },
   { ext: 'tsv', type: 'cell', mime: 'text/tab-separated-values', canEdit: true, exportTargets: ['csv', 'xlsx', 'json', 'pdf'] },
   { ext: 'json', type: 'cell', mime: 'application/json', canEdit: true, exportTargets: ['json', 'xlsx', 'csv', 'pdf'] },
+  { ext: 'ods', type: 'cell', mime: 'application/vnd.oasis.opendocument.spreadsheet', canEdit: true, exportTargets: ['xlsx', 'csv', 'json', 'pdf'] },
 
   // Presentation formats
   { ext: 'pptx', type: 'slide', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', canEdit: true, exportTargets: ['pptx', 'pdf', 'json'] },
   { ext: 'odsp', type: 'slide', mime: 'application/json', canEdit: true, exportTargets: ['pptx', 'pdf', 'json'] },
+  { ext: 'odp', type: 'slide', mime: 'application/vnd.oasis.opendocument.presentation', canEdit: true, exportTargets: ['pptx', 'pdf', 'json'] },
 
   // PDF formats
   { ext: 'pdf', type: 'pdf', mime: 'application/pdf', canEdit: true, exportTargets: ['pdf'] },

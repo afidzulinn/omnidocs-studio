@@ -7,7 +7,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "tsx --test src/converters/converters.test.ts"
+    "test": "tsx --test src/converters/converters.test.ts src/security-collab.test.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -16,13 +16,16 @@
     "express": "^5.1.0",
     "fast-xml-parser": "^5.2.3",
     "jszip": "^3.10.1",
+    "lib0": "^0.2.121",
     "mammoth": "^1.9.1",
     "marked": "^15.0.12",
     "multer": "^2.0.1",
     "pdf-lib": "^1.17.1",
     "pptxgenjs": "^4.0.1",
     "uuid": "^11.1.0",
-    "ws": "^8.18.2"
+    "ws": "^8.18.2",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

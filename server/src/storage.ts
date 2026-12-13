@@ -1,9 +1,13 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { v4 as uuid } from 'uuid';
+import { DATA_DIR, getDb, isDefaultDbPath } from './db.js';
+import { getBlobStore } from './blobStore.js';
+import { computeLineDiff, contentToReadableLines } from './versionDiff.js';
 import type {
   CellContent,
+  CommentItem,
   DocumentType,
   FormContent,
   FormSubmission,
@@ -12,6 +16,9 @@ import type {
   StudioContent,
   StudioDocument,
   StudioDocumentMeta,
+  VersionDiffResult,
+  VersionEntry,
+  VersionSnapshot,
   WordContent,
 } from './types.js';
 import { detectFormatByExtension } from './formats.js';
@@ -48,79 +55,192 @@ import {
   exportFormResponsesToXlsx,
   exportFormToPdf,
 } from './converters/formConverter.js';
+import { convertLegacyWithLibreOffice } from './converters/legacyConverter.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.resolve(__dirname, '../../data');
-const META_DIR = path.join(DATA_DIR, 'meta');
-const BLOB_DIR = path.join(DATA_DIR, 'blobs');
+const LEGACY_META_DIR = path.join(DATA_DIR, 'meta');
+const MAX_VERSIONS_PER_DOC = 50;
 
-export async function ensureStorage(): Promise<void> {
-  await fs.mkdir(META_DIR, { recursive: true });
-  await fs.mkdir(BLOB_DIR, { recursive: true });
+function pdfBlobKey(id: string): string {
+  return `${id}.pdf`;
+}
 
-  const existing = (await fs.readdir(META_DIR)).filter((f) => f.endsWith('.json'));
-  if (existing.length === 0) {
-    await createDocument({ title: 'Project Proposal', type: 'word', extension: 'docx', roomId: 'room-collab' });
-    await createDocument({ title: 'Q3 Financial Model', type: 'cell', extension: 'xlsx', roomId: 'room-collab' });
-    await createDocument({ title: 'Product Roadmap Deck', type: 'slide', extension: 'pptx', roomId: 'room-public' });
-    await createDocument({ title: 'Contract Review', type: 'pdf', extension: 'pdf', roomId: 'room-public' });
-    await createDocument({ title: 'Client Onboarding Form', type: 'form', extension: 'oform', roomId: 'room-forms' });
-  } else {
-    // Ensure at least one sample form exists if upgrading from initial seed
-    const all = await listDocuments();
-    if (!all.some((d) => d.type === 'form')) {
-      await createDocument({ title: 'Client Onboarding Form', type: 'form', extension: 'oform', roomId: 'room-forms' });
+function getVersionEntries(documentId: string): VersionEntry[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, label, saved_at, size_bytes, author
+       FROM document_versions
+       WHERE document_id = ?
+       ORDER BY saved_at DESC, rowid DESC`
+    )
+    .all(documentId) as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    label: String(r.label),
+    savedAt: String(r.saved_at),
+    sizeBytes: Number(r.size_bytes),
+    author: r.author ? String(r.author) : undefined,
+    hasSnapshot: true,
+  }));
+}
+
+function hydrateDocumentMeta(row: Record<string, unknown>): StudioDocumentMeta {
+  const id = String(row.id);
+  return {
+    id,
+    title: String(row.title),
+    type: row.type as DocumentType,
+    extension: String(row.extension),
+    roomId: row.room_id ? String(row.room_id) : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    sizeBytes: Number(row.size_bytes),
+    favorite: Boolean(row.favorite),
+    comments: JSON.parse(String(row.comments_json || '[]')) as CommentItem[],
+    versions: getVersionEntries(id),
+  };
+}
+
+function hydrateDocument(row: Record<string, unknown>): StudioDocument {
+  return {
+    ...hydrateDocumentMeta(row),
+    content: JSON.parse(String(row.content_json)) as StudioContent,
+  };
+}
+
+function insertVersionSnapshot(opts: {
+  documentId: string;
+  label: string;
+  savedAt: string;
+  sizeBytes: number;
+  author?: string;
+  content: StudioContent;
+  versionId?: string;
+}): VersionEntry {
+  const db = getDb();
+  const id = opts.versionId || uuid();
+  const author = opts.author || 'Workspace Author';
+  db.prepare(
+    `INSERT INTO document_versions (id, document_id, label, saved_at, size_bytes, author, content_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, opts.documentId, opts.label, opts.savedAt, opts.sizeBytes, author, JSON.stringify(opts.content));
+
+  // Keep only the most recent MAX_VERSIONS_PER_DOC snapshots per document
+  db.prepare(
+    `DELETE FROM document_versions
+     WHERE document_id = ? AND id NOT IN (
+       SELECT id FROM document_versions WHERE document_id = ? ORDER BY saved_at DESC, rowid DESC LIMIT ?
+     )`
+  ).run(opts.documentId, opts.documentId, MAX_VERSIONS_PER_DOC);
+
+  return {
+    id,
+    label: opts.label,
+    savedAt: opts.savedAt,
+    sizeBytes: opts.sizeBytes,
+    author,
+    hasSnapshot: true,
+  };
+}
+
+async function migrateLegacyJsonDocumentsIfNeeded(): Promise<number> {
+  const db = getDb();
+  const count = (db.prepare('SELECT COUNT(*) AS cnt FROM documents').get() as { cnt: number }).cnt;
+  if (count > 0 || !isDefaultDbPath() || !fsSync.existsSync(LEGACY_META_DIR)) return count;
+
+  const files = (await fs.readdir(LEGACY_META_DIR)).filter((f) => f.endsWith('.json'));
+  let migrated = 0;
+  for (const file of files) {
+    try {
+      const raw = await fs.readFile(path.join(LEGACY_META_DIR, file), 'utf8');
+      const doc = JSON.parse(raw) as StudioDocument;
+      if (!doc?.id || !doc?.type || !doc?.content) continue;
+      db.prepare(
+        `INSERT OR IGNORE INTO documents
+          (id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        doc.id,
+        doc.title,
+        doc.type,
+        doc.extension,
+        doc.roomId ?? null,
+        doc.createdAt,
+        doc.updatedAt,
+        doc.sizeBytes || 0,
+        doc.favorite ? 1 : 0,
+        JSON.stringify(doc.comments || []),
+        JSON.stringify(doc.content)
+      );
+
+      // Seed an initial snapshot with the migrated content so version restore works immediately
+      const latestVer = doc.versions?.[0];
+      insertVersionSnapshot({
+        documentId: doc.id,
+        versionId: latestVer?.id,
+        label: latestVer?.label || 'Migrated snapshot',
+        savedAt: latestVer?.savedAt || doc.updatedAt,
+        sizeBytes: doc.sizeBytes || Buffer.byteLength(JSON.stringify(doc.content)),
+        author: 'Migration',
+        content: doc.content,
+      });
+      migrated++;
+    } catch {
+      // skip corrupted legacy entry
     }
   }
+  return migrated;
 }
 
-function metaPath(id: string): string {
-  return path.join(META_DIR, `${id}.json`);
-}
+export async function ensureStorage(): Promise<void> {
+  getDb();
+  const migrated = await migrateLegacyJsonDocumentsIfNeeded();
+  const db = getDb();
+  const existingCount = (db.prepare('SELECT COUNT(*) AS cnt FROM documents').get() as { cnt: number }).cnt;
 
-function blobPath(id: string): string {
-  return path.join(BLOB_DIR, `${id}.pdf`);
-}
-
-function toMeta(doc: StudioDocument): StudioDocumentMeta {
-  const { content: _content, ...meta } = doc;
-  return meta;
+  if (existingCount === 0 && migrated === 0) {
+    await createDocument({ title: 'Project Proposal', type: 'word', extension: 'docx', roomId: 'room-collab', author: 'Workspace Owner' });
+    await createDocument({ title: 'Q3 Financial Model', type: 'cell', extension: 'xlsx', roomId: 'room-collab', author: 'Workspace Owner' });
+    await createDocument({ title: 'Product Roadmap Deck', type: 'slide', extension: 'pptx', roomId: 'room-public', author: 'Workspace Owner' });
+    await createDocument({ title: 'Contract Review', type: 'pdf', extension: 'pdf', roomId: 'room-public', author: 'Workspace Owner' });
+    await createDocument({ title: 'Client Onboarding Form', type: 'form', extension: 'oform', roomId: 'room-forms', author: 'Workspace Owner' });
+  } else {
+    const hasForm = db.prepare("SELECT id FROM documents WHERE type = 'form' LIMIT 1").get();
+    if (!hasForm) {
+      await createDocument({ title: 'Client Onboarding Form', type: 'form', extension: 'oform', roomId: 'room-forms', author: 'Workspace Owner' });
+    }
+  }
 }
 
 export async function listDocuments(roomId?: string): Promise<StudioDocumentMeta[]> {
-  await fs.mkdir(META_DIR, { recursive: true });
-  const files = (await fs.readdir(META_DIR)).filter((f) => f.endsWith('.json'));
-  const items: StudioDocumentMeta[] = [];
-
-  for (const file of files) {
-    try {
-      const raw = await fs.readFile(path.join(META_DIR, file), 'utf8');
-      const doc = JSON.parse(raw) as StudioDocument;
-      if (roomId && doc.roomId !== roomId) continue;
-      items.push(toMeta(doc));
-    } catch {
-      // skip corrupted entry
-    }
-  }
-
-  return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const db = getDb();
+  const rows = roomId
+    ? (db.prepare('SELECT * FROM documents WHERE room_id = ? ORDER BY updated_at DESC').all(roomId) as Array<Record<string, unknown>>)
+    : (db.prepare('SELECT * FROM documents ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>);
+  return rows.map(hydrateDocumentMeta);
 }
 
 export async function getDocument(id: string): Promise<StudioDocument | null> {
-  try {
-    const raw = await fs.readFile(metaPath(id), 'utf8');
-    return JSON.parse(raw) as StudioDocument;
-  } catch {
-    return null;
-  }
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM documents WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  return row ? hydrateDocument(row) : null;
 }
 
 export async function getRawPdfBuffer(id: string): Promise<Buffer | null> {
-  try {
-    return await fs.readFile(blobPath(id));
-  } catch {
-    return null;
-  }
+  return getBlobStore().get(pdfBlobKey(id));
+}
+
+export function getYjsState(id: string): Uint8Array | null {
+  const db = getDb();
+  const row = db.prepare('SELECT yjs_state FROM documents WHERE id = ?').get(id) as { yjs_state?: Uint8Array | null } | undefined;
+  if (!row?.yjs_state) return null;
+  return row.yjs_state instanceof Uint8Array ? row.yjs_state : new Uint8Array(row.yjs_state);
+}
+
+export function saveYjsState(id: string, state: Uint8Array): void {
+  const db = getDb();
+  db.prepare('UPDATE documents SET yjs_state = ? WHERE id = ?').run(state, id);
 }
 
 export async function createDocument(opts: {
@@ -128,7 +248,9 @@ export async function createDocument(opts: {
   type: DocumentType;
   extension?: string;
   roomId?: string;
+  author?: string;
 }): Promise<StudioDocument> {
+  const db = getDb();
   const id = uuid();
   const now = new Date().toISOString();
   const defaultExt: Record<DocumentType, string> = {
@@ -140,6 +262,7 @@ export async function createDocument(opts: {
   };
   const ext = (opts.extension || defaultExt[opts.type]).toLowerCase();
   const title = (opts.title || `Untitled ${opts.type.toUpperCase()}`).trim();
+  const roomId = opts.roomId || (opts.type === 'form' ? 'room-forms' : 'room-collab');
 
   let content: StudioContent;
   let sizeBytes = 0;
@@ -160,33 +283,34 @@ export async function createDocument(opts: {
     const created = await createDefaultPdfBuffer(title);
     content = created.content;
     sizeBytes = created.buffer.length;
-    await fs.writeFile(blobPath(id), created.buffer);
+    await getBlobStore().put(pdfBlobKey(id), created.buffer, 'application/pdf');
   }
 
-  const doc: StudioDocument = {
-    id,
-    title,
-    type: opts.type,
-    extension: ext,
-    roomId: opts.roomId || (opts.type === 'form' ? 'room-forms' : 'room-collab'),
-    createdAt: now,
-    updatedAt: now,
-    sizeBytes,
-    favorite: false,
-    comments: [],
-    versions: [{ id: uuid(), label: 'Initial version', savedAt: now, sizeBytes }],
-    content,
-  };
+  db.prepare(
+    `INSERT INTO documents
+      (id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
+  ).run(id, title, opts.type, ext, roomId, now, now, sizeBytes, JSON.stringify(content));
 
-  await fs.writeFile(metaPath(id), JSON.stringify(doc, null, 2), 'utf8');
-  return doc;
+  insertVersionSnapshot({
+    documentId: id,
+    label: 'Initial version',
+    savedAt: now,
+    sizeBytes,
+    author: opts.author || 'Workspace Author',
+    content,
+  });
+
+  return (await getDocument(id))!;
 }
 
 export async function importUploadedDocument(
   filename: string,
   buffer: Buffer,
-  roomId?: string
+  roomId?: string,
+  author?: string
 ): Promise<StudioDocument> {
+  const db = getDb();
   const id = uuid();
   const now = new Date().toISOString();
   const spec = detectFormatByExtension(filename);
@@ -194,11 +318,26 @@ export async function importUploadedDocument(
 
   let content: StudioContent;
   if (spec.type === 'word') {
-    content = await importWordBuffer(buffer, spec.ext, title);
+    if (spec.ext === 'doc' || spec.ext === 'odt') {
+      const converted = await convertLegacyWithLibreOffice(buffer, spec.ext, 'docx');
+      content = await importWordBuffer(converted, 'docx', title);
+    } else {
+      content = await importWordBuffer(buffer, spec.ext, title);
+    }
   } else if (spec.type === 'cell') {
-    content = await importCellBuffer(buffer, spec.ext);
+    if (spec.ext === 'ods') {
+      const converted = await convertLegacyWithLibreOffice(buffer, spec.ext, 'xlsx');
+      content = await importCellBuffer(converted, 'xlsx');
+    } else {
+      content = await importCellBuffer(buffer, spec.ext);
+    }
   } else if (spec.type === 'slide') {
-    content = await importSlideBuffer(buffer, spec.ext);
+    if (spec.ext === 'odp') {
+      const converted = await convertLegacyWithLibreOffice(buffer, spec.ext, 'pptx');
+      content = await importSlideBuffer(converted, 'pptx');
+    } else {
+      content = await importSlideBuffer(buffer, spec.ext);
+    }
   } else if (spec.type === 'form') {
     try {
       content = JSON.parse(buffer.toString('utf8')) as FormContent;
@@ -207,53 +346,144 @@ export async function importUploadedDocument(
     }
   } else {
     content = await inspectPdfBuffer(buffer);
-    await fs.writeFile(blobPath(id), buffer);
+    await getBlobStore().put(pdfBlobKey(id), buffer, 'application/pdf');
   }
 
-  const doc: StudioDocument = {
-    id,
-    title,
-    type: spec.type,
-    extension: spec.ext,
-    roomId: roomId || 'room-collab',
-    createdAt: now,
-    updatedAt: now,
-    sizeBytes: buffer.length,
-    favorite: false,
-    comments: [],
-    versions: [{ id: uuid(), label: `Imported .${spec.ext}`, savedAt: now, sizeBytes: buffer.length }],
-    content,
-  };
+  db.prepare(
+    `INSERT INTO documents
+      (id, title, type, extension, room_id, created_at, updated_at, size_bytes, favorite, comments_json, content_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?)`
+  ).run(id, title, spec.type, spec.ext, roomId || 'room-collab', now, now, buffer.length, JSON.stringify(content));
 
-  await fs.writeFile(metaPath(id), JSON.stringify(doc, null, 2), 'utf8');
-  return doc;
+  insertVersionSnapshot({
+    documentId: id,
+    label: `Imported .${spec.ext}`,
+    savedAt: now,
+    sizeBytes: buffer.length,
+    author: author || 'Workspace Author',
+    content,
+  });
+
+  return (await getDocument(id))!;
 }
 
 export async function saveDocumentContent(
   id: string,
   content: StudioContent,
-  snapshotLabel?: string
+  snapshotLabel?: string,
+  author?: string
 ): Promise<StudioDocument | null> {
   const doc = await getDocument(id);
   if (!doc) return null;
 
+  const db = getDb();
   const now = new Date().toISOString();
-  doc.content = content;
-  doc.updatedAt = now;
-  doc.sizeBytes = Buffer.byteLength(JSON.stringify(content));
+  const contentJson = JSON.stringify(content);
+  const sizeBytes = Buffer.byteLength(contentJson);
+
+  db.prepare('UPDATE documents SET content_json = ?, updated_at = ?, size_bytes = ? WHERE id = ?').run(
+    contentJson,
+    now,
+    sizeBytes,
+    id
+  );
 
   if (snapshotLabel) {
-    doc.versions.unshift({
-      id: uuid(),
+    insertVersionSnapshot({
+      documentId: id,
       label: snapshotLabel,
       savedAt: now,
-      sizeBytes: doc.sizeBytes,
+      sizeBytes,
+      author,
+      content,
     });
-    doc.versions = doc.versions.slice(0, 30);
   }
 
-  await fs.writeFile(metaPath(id), JSON.stringify(doc, null, 2), 'utf8');
-  return doc;
+  return getDocument(id);
+}
+
+export async function listDocumentVersions(documentId: string): Promise<VersionEntry[] | null> {
+  const doc = await getDocument(documentId);
+  if (!doc) return null;
+  return getVersionEntries(documentId);
+}
+
+export async function getDocumentVersionSnapshot(
+  documentId: string,
+  versionId: string
+): Promise<VersionSnapshot | null> {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `SELECT id, document_id, label, saved_at, size_bytes, author, content_json
+       FROM document_versions
+       WHERE document_id = ? AND id = ?`
+    )
+    .get(documentId, versionId) as Record<string, unknown> | undefined;
+
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    documentId: String(row.document_id),
+    label: String(row.label),
+    savedAt: String(row.saved_at),
+    sizeBytes: Number(row.size_bytes),
+    author: row.author ? String(row.author) : undefined,
+    hasSnapshot: true,
+    content: JSON.parse(String(row.content_json)) as StudioContent,
+  };
+}
+
+export async function getDocumentVersionDiff(
+  documentId: string,
+  versionId: string,
+  compareToVersionId?: string
+): Promise<VersionDiffResult | null> {
+  const doc = await getDocument(documentId);
+  if (!doc) return null;
+
+  const version = await getDocumentVersionSnapshot(documentId, versionId);
+  if (!version) return null;
+
+  let compareContent = doc.content;
+  let compareLabel = 'Current working version';
+  if (compareToVersionId) {
+    const targetVer = await getDocumentVersionSnapshot(documentId, compareToVersionId);
+    if (!targetVer) return null;
+    compareContent = targetVer.content;
+    compareLabel = `${targetVer.label} (${targetVer.savedAt})`;
+  }
+
+  const oldLines = contentToReadableLines(doc.type, version.content);
+  const newLines = contentToReadableLines(doc.type, compareContent);
+  const diff = computeLineDiff(oldLines, newLines);
+
+  return {
+    version,
+    compareLabel,
+    summary: diff.summary,
+    lines: diff.lines,
+  };
+}
+
+export async function restoreDocumentVersion(
+  documentId: string,
+  versionId: string,
+  author?: string
+): Promise<StudioDocument | null> {
+  const snapshot = await getDocumentVersionSnapshot(documentId, versionId);
+  if (!snapshot) return null;
+
+  const db = getDb();
+  // Clear persisted Yjs state so restored content becomes the canonical baseline on next sync
+  db.prepare('UPDATE documents SET yjs_state = NULL WHERE id = ?').run(documentId);
+
+  return saveDocumentContent(
+    documentId,
+    snapshot.content,
+    `Restored from "${snapshot.label}"`,
+    author
+  );
 }
 
 export async function addFormSubmission(
@@ -271,10 +501,8 @@ export async function addFormSubmission(
     answers,
   };
   fc.submissions = [submission, ...(fc.submissions || [])];
-  doc.updatedAt = submission.submittedAt;
-  doc.sizeBytes = Buffer.byteLength(JSON.stringify(fc));
-  await fs.writeFile(metaPath(id), JSON.stringify(doc, null, 2), 'utf8');
-  return { document: doc, submission };
+  const updated = await saveDocumentContent(id, fc);
+  return updated ? { document: updated, submission } : null;
 }
 
 export async function patchDocumentMeta(
@@ -284,24 +512,26 @@ export async function patchDocumentMeta(
   const doc = await getDocument(id);
   if (!doc) return null;
 
-  if (typeof patch.title === 'string' && patch.title.trim()) doc.title = patch.title.trim();
-  if (typeof patch.favorite === 'boolean') doc.favorite = patch.favorite;
-  if (typeof patch.roomId === 'string') doc.roomId = patch.roomId;
-  if (Array.isArray(patch.comments)) doc.comments = patch.comments;
-  doc.updatedAt = new Date().toISOString();
+  const title = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : doc.title;
+  const favorite = typeof patch.favorite === 'boolean' ? patch.favorite : Boolean(doc.favorite);
+  const roomId = typeof patch.roomId === 'string' ? patch.roomId : doc.roomId;
+  const comments = Array.isArray(patch.comments) ? patch.comments : doc.comments;
+  const updatedAt = new Date().toISOString();
 
-  await fs.writeFile(metaPath(id), JSON.stringify(doc, null, 2), 'utf8');
-  return doc;
+  const db = getDb();
+  db.prepare(
+    'UPDATE documents SET title = ?, favorite = ?, room_id = ?, comments_json = ?, updated_at = ? WHERE id = ?'
+  ).run(title, favorite ? 1 : 0, roomId ?? null, JSON.stringify(comments), updatedAt, id);
+
+  return getDocument(id);
 }
 
 export async function deleteDocument(id: string): Promise<boolean> {
-  try {
-    await fs.unlink(metaPath(id));
-    await fs.unlink(blobPath(id)).catch(() => undefined);
-    return true;
-  } catch {
-    return false;
-  }
+  const db = getDb();
+  const res = db.prepare('DELETE FROM documents WHERE id = ?').run(id);
+  if (Number(res.changes) === 0) return false;
+  await getBlobStore().delete(pdfBlobKey(id));
+  return true;
 }
 
 export async function exportDocument(id: string, format: string): Promise<{ buffer: Buffer; filename: string } | null> {
@@ -354,10 +584,6 @@ export async function exportDocument(id: string, format: string): Promise<{ buff
   return null;
 }
 
-/**
- * Standalone Universal Document Converter (Pillar 5)
- * Converts any uploaded buffer directly to targetFormat without persisting to workspace.
- */
 export async function convertBufferStandalone(
   filename: string,
   buffer: Buffer,

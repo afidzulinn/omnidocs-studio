@@ -194,52 +194,121 @@ export async function importSlideBuffer(buffer: Buffer, ext: string): Promise<Sl
   const EMU_H = 6858000;
 
   for (let idx = 0; idx < slideFiles.length; idx++) {
-    const xmlStr = await zip.files[slideFiles[idx]].async('string');
+    const slidePath = slideFiles[idx];
+    const xmlStr = await zip.files[slidePath].async('string');
     const parsed = parser.parse(xmlStr);
-    const spTree = parsed?.['p:sld']?.['p:cSld']?.['p:spTree'];
-    const rawShapes = spTree?.['p:sp'];
-    const shapeList = Array.isArray(rawShapes) ? rawShapes : rawShapes ? [rawShapes] : [];
+    const cSld = parsed?.['p:sld']?.['p:cSld'];
+    const spTree = cSld?.['p:spTree'];
+
+    // Extract slide background hex color if defined
+    const bgHex = cSld?.['p:bg']?.['p:bgPr']?.['a:solidFill']?.['a:srgbClr']?.['@_val'];
+    const background = typeof bgHex === 'string' && /^[0-9a-fA-F]{6}$/.test(bgHex) ? `#${bgHex}` : '#ffffff';
+
+    // Load slide relationships for embedded images (ppt/slides/_rels/slideN.xml.rels)
+    const relsPath = slidePath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+    const relMap = new Map<string, string>();
+    if (zip.files[relsPath]) {
+      try {
+        const relsXml = await zip.files[relsPath].async('string');
+        const relsParsed = parser.parse(relsXml);
+        const rawRels = relsParsed?.Relationships?.Relationship;
+        const relList = Array.isArray(rawRels) ? rawRels : rawRels ? [rawRels] : [];
+        for (const r of relList) {
+          if (r['@_Id'] && r['@_Target']) {
+            const target = String(r['@_Target']).replace(/^\.\.\//, 'ppt/');
+            relMap.set(String(r['@_Id']), target);
+          }
+        }
+      } catch {
+        // ignore missing/malformed rels
+      }
+    }
 
     const elements: SlideElement[] = [];
-    shapeList.forEach((sp: Record<string, unknown>, sIdx: number) => {
-      const texts: string[] = [];
-      collectTextFromXmlNode(sp['p:txBody'], texts);
-      const combined = texts.join(' ').trim();
-      if (!combined) return;
-
-      const xfrm = (sp['p:spPr'] as Record<string, unknown> | undefined)?.['a:xfrm'] as
-        | Record<string, Record<string, string>>
-        | undefined;
+    const readBox = (spPr: Record<string, unknown> | undefined, fallbackY: number) => {
+      const xfrm = spPr?.['a:xfrm'] as Record<string, Record<string, string>> | undefined;
       const offX = Number(xfrm?.['a:off']?.['@_x'] ?? 0);
       const offY = Number(xfrm?.['a:off']?.['@_y'] ?? 0);
       const extCx = Number(xfrm?.['a:ext']?.['@_cx'] ?? 0);
       const extCy = Number(xfrm?.['a:ext']?.['@_cy'] ?? 0);
-
       const hasCoords = extCx > 0 && extCy > 0;
-      const x = hasCoords ? Math.max(20, Math.min(860, Math.round((offX / EMU_W) * 960))) : 60;
-      const y = hasCoords ? Math.max(20, Math.min(460, Math.round((offY / EMU_H) * 540))) : 60 + sIdx * 95;
-      const w = hasCoords ? Math.max(120, Math.min(900, Math.round((extCx / EMU_W) * 960))) : 840;
-      const h = hasCoords ? Math.max(48, Math.min(460, Math.round((extCy / EMU_H) * 540))) : 80;
+      return {
+        x: hasCoords ? Math.max(10, Math.min(880, Math.round((offX / EMU_W) * 960))) : 60,
+        y: hasCoords ? Math.max(10, Math.min(480, Math.round((offY / EMU_H) * 540))) : fallbackY,
+        w: hasCoords ? Math.max(40, Math.min(920, Math.round((extCx / EMU_W) * 960))) : 840,
+        h: hasCoords ? Math.max(20, Math.min(500, Math.round((extCy / EMU_H) * 540))) : 80,
+      };
+    };
 
-      elements.push({
-        id: `imp-${idx + 1}-${sIdx + 1}`,
-        type: 'text',
-        x,
-        y,
-        w,
-        h,
-        text: combined,
-        fontSize: sIdx === 0 ? 32 : 18,
-        bold: sIdx === 0,
-        color: '#0f172a',
-        align: 'left',
-      });
+    // Shapes & Text boxes
+    const rawShapes = spTree?.['p:sp'];
+    const shapeList = Array.isArray(rawShapes) ? rawShapes : rawShapes ? [rawShapes] : [];
+    shapeList.forEach((sp: Record<string, unknown>, sIdx: number) => {
+      const spPr = sp['p:spPr'] as Record<string, unknown> | undefined;
+      const box = readBox(spPr, 60 + sIdx * 95);
+      const fillHex = (spPr?.['a:solidFill'] as Record<string, Record<string, string>> | undefined)?.['a:srgbClr']?.['@_val'];
+      const prstGeom = (spPr?.['a:prstGeom'] as Record<string, string> | undefined)?.['@_prst'];
+
+      const texts: string[] = [];
+      collectTextFromXmlNode(sp['p:txBody'], texts);
+      const combined = texts.join(' ').trim();
+
+      if (combined) {
+        const isDarkBg = background === '#0f172a' || background === '#1e1b4b';
+        elements.push({
+          id: `imp-${idx + 1}-${sIdx + 1}`,
+          type: 'text',
+          ...box,
+          text: combined,
+          fontSize: sIdx === 0 ? 32 : 18,
+          bold: sIdx === 0,
+          color: isDarkBg ? '#f8fafc' : '#0f172a',
+          align: 'left',
+        });
+      } else if (fillHex && /^[0-9a-fA-F]{6}$/.test(fillHex)) {
+        const shapeType: SlideElement['type'] =
+          prstGeom === 'ellipse' ? 'ellipse' : prstGeom === 'triangle' ? 'triangle' : 'rect';
+        elements.push({
+          id: `imp-shp-${idx + 1}-${sIdx + 1}`,
+          type: shapeType,
+          ...box,
+          fill: `#${fillHex}`,
+          borderRadius: prstGeom === 'roundRect' ? 10 : 0,
+        });
+      }
     });
+
+    // Embedded images (p:pic -> ppt/media/*)
+    const rawPics = spTree?.['p:pic'];
+    const picList = Array.isArray(rawPics) ? rawPics : rawPics ? [rawPics] : [];
+    for (let pIdx = 0; pIdx < picList.length; pIdx++) {
+      const pic = picList[pIdx] as Record<string, unknown>;
+      const embedId = (
+        (pic['p:blipFill'] as Record<string, Record<string, string>> | undefined)?.['a:blip']
+      )?.['@_r:embed'];
+      const mediaPath = embedId ? relMap.get(embedId) : undefined;
+      if (mediaPath && zip.files[mediaPath]) {
+        try {
+          const b64 = await zip.files[mediaPath].async('base64');
+          const extLower = mediaPath.split('.').pop()?.toLowerCase() || 'png';
+          const mime = extLower === 'jpg' || extLower === 'jpeg' ? 'image/jpeg' : `image/${extLower}`;
+          const box = readBox(pic['p:spPr'] as Record<string, unknown> | undefined, 100);
+          elements.push({
+            id: `imp-img-${idx + 1}-${pIdx + 1}`,
+            type: 'image',
+            ...box,
+            src: `data:${mime};base64,${b64}`,
+          });
+        } catch {
+          // ignore unreadable media entry
+        }
+      }
+    }
 
     slides.push({
       id: `slide-${idx + 1}`,
-      title: elements[0]?.text?.slice(0, 32) || `Slide ${idx + 1}`,
-      background: '#ffffff',
+      title: elements.find((e) => e.type === 'text')?.text?.slice(0, 32) || `Slide ${idx + 1}`,
+      background,
       transition: 'fade',
       notes: '',
       elements,

@@ -1,0 +1,45 @@
+# 09. Production Docker Compose Stack (OmniDocs Studio + MinIO S3 Storage)
+# Clean-room equivalent inspired by ONLYOFFICE/Docker-DocumentServer & Docker-CommunityServer
+
+services:
+  omnidocs:
+    image: node:24-alpine
+    working_dir: /app
+    command: sh -c "npm --prefix server run start"
+    ports:
+      - "4000:4000"
+    environment:
+      PORT: "4000"
+      OMNIDOCS_JWT_SECRET: "replace-with-32-byte-random-hex-secret"
+      OMNIDOCS_DB_PATH: "/data/omnidocs.sqlite"
+      OMNIDOCS_RATE_LIMIT_MAX: "300"
+      OMNIDOCS_RATE_LIMIT_WINDOW_MS: "60000"
+      # Optional S3/MinIO scalable object storage for PDFs & large binaries:
+      S3_ENDPOINT: "http://minio:9000"
+      S3_BUCKET: "omnidocs-blobs"
+      S3_REGION: "us-east-1"
+      S3_ACCESS_KEY: "minioadmin"
+      S3_SECRET_KEY: "minioadmin123"
+    volumes:
+      - ../../:/app
+      - omnidocs_data:/data
+    depends_on:
+      - minio
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: "minioadmin"
+      MINIO_ROOT_PASSWORD: "minioadmin123"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+volumes:
+  omnidocs_data:
+  minio_data:

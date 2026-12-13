@@ -19,10 +19,11 @@ interface Props {
   content: FormContent;
   onChange: (next: FormContent) => void;
   onExport: (format: string) => void;
+  readOnly?: boolean;
 }
 
-export const FormEditor: React.FC<Props> = ({ docId, title, content, onChange, onExport }) => {
-  const [mode, setMode] = useState<'design' | 'fill' | 'responses'>('design');
+export const FormEditor: React.FC<Props> = ({ docId, title, content, onChange, onExport, readOnly = false }) => {
+  const [mode, setMode] = useState<'design' | 'fill' | 'responses'>(readOnly ? 'fill' : 'design');
   const [answers, setAnswers] = useState<Record<string, string | boolean>>({});
   const [fillerName, setFillerName] = useState('Workspace Guest');
   const [submittedOk, setSubmittedOk] = useState(false);
@@ -64,14 +65,16 @@ export const FormEditor: React.FC<Props> = ({ docId, title, content, onChange, o
       {/* Form Studio Toolbar */}
       <div className="bg-white border-b border-slate-200 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-1">
-          <button
-            onClick={() => setMode('design')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${
-              mode === 'design' ? 'bg-violet-600 text-white' : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" /> Form Designer
-          </button>
+          {!readOnly && (
+            <button
+              onClick={() => setMode('design')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${
+                mode === 'design' ? 'bg-violet-600 text-white' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" /> Form Designer
+            </button>
+          )}
           <button
             onClick={() => setMode('fill')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium ${

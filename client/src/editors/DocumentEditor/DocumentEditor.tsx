@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
+import Collaboration from '@tiptap/extension-collaboration';
+import CollaborationCursor from '@tiptap/extension-collaboration-cursor';
 import Underline from '@tiptap/extension-underline';
 import TextAlign from '@tiptap/extension-text-align';
 import TextStyle from '@tiptap/extension-text-style';
@@ -25,8 +27,11 @@ import {
   Bold,
   CheckSquare,
   Code,
+  Columns,
   Download,
+  FileCheck,
   FileText,
+  GitPullRequest,
   Heading1,
   Heading2,
   Heading3,
@@ -36,27 +41,35 @@ import {
   Link2,
   List,
   ListOrdered,
+  ListTree,
+  Mail,
   Minus,
   Printer,
   Quote,
   Redo2,
   Search,
+  Stamp,
   Strikethrough,
   Table as TableIcon,
   Underline as UnderlineIcon,
   Undo2,
 } from 'lucide-react';
 import type { WordContent } from '../../types';
+import type { OmniDocsYjsProvider } from '../../collab/yjsProvider';
+import { runMailMergeApi } from '../../api';
 
 interface Props {
+  docId?: string;
   content: WordContent;
   onChange: (next: WordContent) => void;
   onExport: (format: string) => void;
   zoom: number;
   onZoomChange: (z: number) => void;
+  yjsProvider?: OmniDocsYjsProvider | null;
+  readOnly?: boolean;
 }
 
-type RibbonTab = 'home' | 'insert' | 'layout' | 'view';
+type RibbonTab = 'home' | 'insert' | 'layout' | 'review' | 'view';
 
 const PAGE_DIMS = {
   A4: { w: 794, h: 1123 },
@@ -64,51 +77,103 @@ const PAGE_DIMS = {
   Legal: { w: 816, h: 1344 },
 };
 
-export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, zoom, onZoomChange }) => {
+export const DocumentEditor: React.FC<Props> = ({
+  docId,
+  content,
+  onChange,
+  onExport,
+  zoom,
+  onZoomChange,
+  yjsProvider,
+  readOnly = false,
+}) => {
   const [ribbonTab, setRibbonTab] = useState<RibbonTab>('home');
   const [showOutline, setShowOutline] = useState(true);
   const [showFind, setShowFind] = useState(false);
   const [findText, setFindText] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [replaceMsg, setReplaceMsg] = useState('');
+  const [mailMergeOpen, setMailMergeOpen] = useState(false);
+  const [mailMergeJson, setMailMergeJson] = useState(
+    JSON.stringify(
+      [
+        { name: 'Rina Kusuma', company: 'Nusantara Cloud', plan: 'Enterprise' },
+        { name: 'Budi Santoso', company: 'Garuda FinTech', plan: 'Pro' },
+      ],
+      null,
+      2
+    )
+  );
+  const [mailMergeResult, setMailMergeResult] = useState<string | null>(null);
+  const latestContentRef = useRef(content);
+  latestContentRef.current = content;
 
-  const editor = useEditor({
-    extensions: [
-      StarterKit,
-      Underline,
-      TextStyle,
-      Color,
-      FontFamily,
-      Highlight.configure({ multicolor: true }),
-      TextAlign.configure({ types: ['heading', 'paragraph'] }),
-      Table.configure({ resizable: true }),
-      TableRow,
-      TableHeader,
-      TableCell,
-      Image.configure({ allowBase64: true }),
-      Link.configure({ openOnClick: false }),
-      TaskList,
-      TaskItem.configure({ nested: true }),
-      Placeholder.configure({ placeholder: 'Start typing your document...' }),
-      CharacterCount,
-    ],
-    content: content.html,
-    editorProps: {
-      attributes: {
-        class: 'omnidocs-prose',
+  const editor = useEditor(
+    {
+      editable: !readOnly,
+      extensions: [
+        StarterKit.configure(yjsProvider ? { history: false } : {}),
+        Underline,
+        TextStyle,
+        Color,
+        FontFamily,
+        Highlight.configure({ multicolor: true }),
+        TextAlign.configure({ types: ['heading', 'paragraph'] }),
+        Table.configure({ resizable: true }),
+        TableRow,
+        TableHeader,
+        TableCell,
+        Image.configure({ allowBase64: true }),
+        Link.configure({ openOnClick: false }),
+        TaskList,
+        TaskItem.configure({ nested: true }),
+        Placeholder.configure({ placeholder: 'Start typing your document...' }),
+        CharacterCount,
+        ...(yjsProvider
+          ? [
+              Collaboration.configure({ document: yjsProvider.doc }),
+              CollaborationCursor.configure({
+                provider: yjsProvider,
+                user: yjsProvider.user,
+              }),
+            ]
+          : []),
+      ],
+      content: yjsProvider ? undefined : content.html,
+      editorProps: {
+        attributes: {
+          class: 'omnidocs-prose',
+        },
+      },
+      onUpdate: ({ editor: ed }) => {
+        if (readOnly) return;
+        const html = ed.getHTML();
+        if (html !== latestContentRef.current.html) {
+          onChange({ ...latestContentRef.current, html });
+        }
       },
     },
-    onUpdate: ({ editor: ed }) => {
-      onChange({ ...content, html: ed.getHTML() });
-    },
-  });
+    [yjsProvider, readOnly]
+  );
 
-  // Sync external document changes (e.g. switching tabs)
+  // Seed Yjs XmlFragment from persisted HTML once initial CRDT sync completes if the Yjs doc is empty
   useEffect(() => {
-    if (editor && editor.getHTML() !== content.html) {
+    if (!editor || !yjsProvider) return;
+    const unsub = yjsProvider.onSync(() => {
+      const frag = yjsProvider.doc.getXmlFragment('default');
+      if (frag.length === 0 && latestContentRef.current.html) {
+        editor.commands.setContent(latestContentRef.current.html, false);
+      }
+    });
+    return unsub;
+  }, [editor, yjsProvider]);
+
+  // Sync external document changes when not in Yjs CRDT mode
+  useEffect(() => {
+    if (!yjsProvider && editor && editor.getHTML() !== content.html) {
       editor.commands.setContent(content.html, false);
     }
-  }, [content.html, editor]);
+  }, [content.html, editor, yjsProvider]);
 
   const headings = useMemo(() => {
     const parser = new DOMParser();
@@ -153,6 +218,73 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
     setReplaceMsg(`Replaced ${matches} occurrence(s)`);
   };
 
+  // Enterprise Word helpers: Auto-TOC, Footnotes, Track Changes, Mail Merge
+  const insertAutoToc = () => {
+    if (!editor || readOnly) return;
+    if (headings.length === 0) {
+      window.alert('Add H1/H2/H3 headings first to generate a Table of Contents.');
+      return;
+    }
+    const items = headings
+      .map((h) => `<li style="margin-left:${(h.level - 1) * 16}px">${h.text}</li>`)
+      .join('');
+    editor
+      .chain()
+      .focus()
+      .insertContent(`<blockquote><strong>Table of Contents</strong><ul>${items}</ul></blockquote>`)
+      .run();
+  };
+
+  const addFootnote = () => {
+    if (!editor || readOnly) return;
+    const text = window.prompt('Enter footnote text:');
+    if (!text?.trim()) return;
+    const nextNotes = [...(content.footnotes || []), { id: `fn-${Date.now()}`, text: text.trim() }];
+    editor.chain().focus().insertContent(`<sup>[${nextNotes.length}]</sup>`).run();
+    onChange({ ...content, footnotes: nextNotes });
+  };
+
+  const insertTrackedSuggestion = (kind: 'insert' | 'delete') => {
+    if (!editor || readOnly) return;
+    const text = window.prompt(kind === 'insert' ? 'Suggested text to insert:' : 'Suggested text to mark for deletion:');
+    if (!text?.trim()) return;
+    const snippet =
+      kind === 'insert'
+        ? `<mark style="background:#dcfce7;color:#166534">[+INS: ${text.trim()}]</mark> `
+        : `<mark style="background:#fee2e2;color:#991b1b"><s>[-DEL: ${text.trim()}]</s></mark> `;
+    editor.chain().focus().insertContent(snippet).run();
+  };
+
+  const resolveAllTrackedChanges = (mode: 'accept' | 'reject') => {
+    if (!editor || readOnly) return;
+    let html = editor.getHTML();
+    if (mode === 'accept') {
+      html = html
+        .replace(/<mark[^>]*>\[\+INS:\s*([^\]]+)\]<\/mark>/gi, '$1')
+        .replace(/<mark[^>]*>(?:<s>)?\[-DEL:\s*[^\]]+\](?:<\/s>)?<\/mark>/gi, '');
+    } else {
+      html = html
+        .replace(/<mark[^>]*>\[\+INS:\s*[^\]]+\]<\/mark>/gi, '')
+        .replace(/<mark[^>]*>(?:<s>)?\[-DEL:\s*([^\]]+)\](?:<\/s>)?<\/mark>/gi, '$1');
+    }
+    editor.commands.setContent(html, true);
+  };
+
+  const handleRunMailMerge = async (createDocs: boolean) => {
+    if (!docId) return;
+    try {
+      const records = JSON.parse(mailMergeJson) as Array<Record<string, string>>;
+      const res = await runMailMergeApi(docId, records, createDocs);
+      setMailMergeResult(
+        createDocs
+          ? `Created ${res.count} merged document(s) in this Room!`
+          : `Previewed ${res.count} merged record(s): ${res.results.map((r) => r.title).join(', ')}`
+      );
+    } catch (err) {
+      setMailMergeResult(`Mail Merge error: ${(err as Error).message}`);
+    }
+  };
+
   const words = editor?.storage.characterCount.words() ?? 0;
   const chars = editor?.storage.characterCount.characters() ?? 0;
 
@@ -162,7 +294,7 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
       <div className="no-print bg-white border-b border-slate-200 select-none">
         <div className="flex items-center justify-between px-3 pt-1.5 border-b border-slate-100 text-xs font-medium">
           <div className="flex items-center gap-1">
-            {(['home', 'insert', 'layout', 'view'] as RibbonTab[]).map((t) => (
+            {(['home', 'insert', 'layout', 'review', 'view'] as RibbonTab[]).map((t) => (
               <button
                 key={t}
                 onClick={() => setRibbonTab(t)}
@@ -284,6 +416,14 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
                 label="Divider / Break"
                 onClick={() => editor.chain().focus().setHorizontalRule().run()}
               />
+              <Sep />
+              <ActionBtn icon={<ListTree className="w-4 h-4" />} label="Auto TOC" onClick={insertAutoToc} />
+              <ActionBtn icon={<FileText className="w-4 h-4" />} label="Footnote" onClick={addFootnote} />
+              <ActionBtn
+                icon={<Mail className="w-4 h-4" />}
+                label="Mail Merge"
+                onClick={() => setMailMergeOpen((v) => !v)}
+              />
             </>
           )}
 
@@ -354,6 +494,69 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
                 />
                 <span>Page numbers</span>
               </label>
+              <label className="flex items-center gap-1.5">
+                <Columns className="w-3.5 h-3.5 text-slate-500" />
+                <span className="font-medium">Columns:</span>
+                <select
+                  value={content.columns || 1}
+                  onChange={(e) => onChange({ ...content, columns: Number(e.target.value) as 1 | 2 | 3 })}
+                  className="border border-slate-200 rounded px-2 py-1 bg-white"
+                >
+                  <option value={1}>1 Column</option>
+                  <option value={2}>2 Columns</option>
+                  <option value={3}>3 Columns</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-1.5">
+                <Stamp className="w-3.5 h-3.5 text-slate-500" />
+                <span className="font-medium">Watermark:</span>
+                <input
+                  type="text"
+                  value={content.watermarkText || ''}
+                  onChange={(e) => onChange({ ...content, watermarkText: e.target.value })}
+                  placeholder="CONFIDENTIAL..."
+                  className="w-32 border border-slate-200 rounded px-2 py-1"
+                />
+              </label>
+            </div>
+          )}
+
+          {ribbonTab === 'review' && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+              <button
+                onClick={() => onChange({ ...content, trackChanges: !content.trackChanges })}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium ${
+                  content.trackChanges
+                    ? 'bg-amber-50 border-amber-400 text-amber-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <GitPullRequest className="w-3.5 h-3.5" />
+                Track Changes: {content.trackChanges ? 'ON' : 'OFF'}
+              </button>
+              <ActionBtn
+                icon={<FileCheck className="w-3.5 h-3.5 text-emerald-600" />}
+                label="Suggest Insert"
+                onClick={() => insertTrackedSuggestion('insert')}
+              />
+              <ActionBtn
+                icon={<Strikethrough className="w-3.5 h-3.5 text-rose-600" />}
+                label="Suggest Delete"
+                onClick={() => insertTrackedSuggestion('delete')}
+              />
+              <Sep />
+              <button
+                onClick={() => resolveAllTrackedChanges('accept')}
+                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
+              >
+                Accept All Revisions
+              </button>
+              <button
+                onClick={() => resolveAllTrackedChanges('reject')}
+                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium"
+              >
+                Reject All Revisions
+              </button>
             </div>
           )}
 
@@ -377,6 +580,41 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
             </div>
           )}
         </div>
+
+        {/* Mail Merge Drawer (Enterprise) */}
+        {mailMergeOpen && (
+          <div className="px-3 py-2.5 bg-indigo-50/70 border-t border-indigo-200 text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-indigo-900">
+                Enterprise Mail Merge — Use <code>{'{{name}}'}</code>, <code>{'{{company}}'}</code> placeholders in document
+              </span>
+              <button onClick={() => setMailMergeOpen(false)} className="text-indigo-600 hover:underline">Close</button>
+            </div>
+            <div className="flex flex-wrap gap-2 items-start">
+              <textarea
+                rows={3}
+                value={mailMergeJson}
+                onChange={(e) => setMailMergeJson(e.target.value)}
+                className="flex-1 min-w-[280px] font-mono text-[11px] bg-white border border-indigo-200 rounded p-2"
+              />
+              <div className="flex flex-col gap-1.5">
+                <button
+                  onClick={() => handleRunMailMerge(false)}
+                  className="px-3 py-1.5 rounded bg-white border border-indigo-300 text-indigo-700 font-medium hover:bg-indigo-100"
+                >
+                  Dry-Run Preview
+                </button>
+                <button
+                  onClick={() => handleRunMailMerge(true)}
+                  className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-medium"
+                >
+                  Generate Merged Docs
+                </button>
+              </div>
+            </div>
+            {mailMergeResult && <div className="text-indigo-800 font-medium">{mailMergeResult}</div>}
+          </div>
+        )}
 
         {/* Find & Replace Drawer */}
         {showFind && (
@@ -445,9 +683,9 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
               <span>{content.pageSize} • {content.orientation}</span>
             </div>
 
-            {/* Editable Page Body */}
+            {/* Editable Page Body (supports Multi-Column Layout + Watermark + Footnotes) */}
             <div
-              className="flex-1"
+              className="relative flex-1"
               style={{
                 paddingTop: `${Math.max(16, content.margins.top * 1.5)}px`,
                 paddingRight: `${Math.max(24, content.margins.right * 2)}px`,
@@ -455,7 +693,44 @@ export const DocumentEditor: React.FC<Props> = ({ content, onChange, onExport, z
                 paddingLeft: `${Math.max(24, content.margins.left * 2)}px`,
               }}
             >
-              <EditorContent editor={editor} />
+              {content.watermarkText && (
+                <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center overflow-hidden">
+                  <span className="text-6xl font-black tracking-widest uppercase text-slate-400/20 -rotate-30 whitespace-nowrap">
+                    {content.watermarkText}
+                  </span>
+                </div>
+              )}
+              <div
+                style={{
+                  columnCount: content.columns || 1,
+                  columnGap: content.columns && content.columns > 1 ? '28px' : undefined,
+                }}
+              >
+                <EditorContent editor={editor} />
+              </div>
+
+              {content.footnotes && content.footnotes.length > 0 && (
+                <div className="mt-8 pt-3 border-t border-slate-200 space-y-1 text-[11px] text-slate-600">
+                  {content.footnotes.map((fn, i) => (
+                    <div key={fn.id} className="flex items-start justify-between gap-2">
+                      <span><strong>[{i + 1}]</strong> {fn.text}</span>
+                      {!readOnly && (
+                        <button
+                          onClick={() =>
+                            onChange({
+                              ...content,
+                              footnotes: (content.footnotes || []).filter((f) => f.id !== fn.id),
+                            })
+                          }
+                          className="text-slate-400 hover:text-red-500 text-[10px]"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Footer Zone */}
